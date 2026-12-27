@@ -9,7 +9,7 @@
 - **严格网卡绑定**：所有 tsnet 出站连接、DNS 查询和 TCP 转发都绑定到选定的 Windows 网卡，不自动切换网卡。
 - **Fail-closed**：选定网卡失效或接口 Index 改变时，关闭本地代理并停止旧运行时；网卡恢复后才会按新绑定重新建立连接，绝不回退到其他网卡。
 - **默认最小暴露**：默认只允许 tailnet 地址、MagicDNS、已接受子网路由和 exit node 路由；公网直连必须显式开启 `allowPublic`。
-- **用户态安装**：Windows 安装包按当前用户安装，不需要管理员权限、系统服务或 TUN 驱动。
+- **用户态安装与免安装 ZIP**：Release 同时提供 Inno Setup 用户态安装包与免安装 ZIP；两者都不需要管理员权限、系统服务或 TUN 驱动，数据统一保存在 `%APPDATA%\tailnet`。
 
 ## 架构
 
@@ -46,7 +46,7 @@ tailnet.exe (Flutter 桌面端) -- 本地控制 API（Bearer token）--> tailnet
 - `/api/health` 与状态页健康摘要：版本、连接/网卡/代理/转发状态、协议列表、Go 内存与默认 512 MiB `GOMEMLIMIT`。
 - 无头 CLI `tailnet-core.exe status` / `logout`（控制台子系统，可在 PowerShell/终端直接等待并取得退出码），通过 `%APPDATA%\tailnet\control.session.json` 访问本机控制 API。
 - 配置原子写入、单实例锁、日志 10 MiB 轮转；日志不记录 authKey、控制 token 或代理密码。
-- Inno Setup 用户态安装包，提供开始菜单快捷方式、可选桌面快捷方式和卸载入口。
+- Inno Setup 用户态安装包，提供开始菜单快捷方式、可选桌面快捷方式和卸载入口；另提供免安装 ZIP，解压后直接运行 `tailnet.exe`。
 
 ## 仓库结构
 
@@ -64,7 +64,8 @@ tailnet/
 ├─ packaging/windows/
 │  └─ tailnet.iss                # Inno Setup 安装脚本
 ├─ tool/
-│  └─ build_windows.ps1          # 本地 Windows 构建脚本
+│  ├─ build_windows.ps1          # 本地 Windows 构建脚本
+│  └─ package_portable.ps1       # 校验 Release 目录并生成免安装 ZIP
 ├─ docs/
 │  ├─ api-contract.md            # core 与 UI 共享接口契约
 │  ├─ build.md                   # 构建、打包与 CI 排查
@@ -76,16 +77,21 @@ tailnet/
 
 ### 使用 Release
 
-1. 从 GitHub Releases 下载 `tailnet-windows-x64-setup.exe`。
-2. 运行安装包，按当前用户安装到 `%LOCALAPPDATA%\Programs\tailnet`，无需管理员权限。
-3. 启动 `tailnet.exe`，在设置中选择网卡并保存。
-4. 完成 tailnet 登录后，将浏览器或应用的 HTTP 代理设置为 `http://127.0.0.1:7891`；支持 SOCKS5 的应用也可指向同一地址。
+Release 同时提供安装包与免安装 ZIP，任选其一：
 
-> 如果仓库尚未发布 Release，或需要从源码验证，可按下一节本地构建。安装包只包含程序文件；卸载不会自动删除 `%APPDATA%\tailnet` 中的配置和 Tailscale 状态。
+- **安装包**：从 GitHub Releases 下载 `tailnet-windows-x64-setup.exe`，运行后按当前用户安装到 `%LOCALAPPDATA%\Programs\tailnet`，无需管理员权限。
+- **免安装 ZIP**：下载 `tailnet-windows-x64-portable.zip`，解压到任意可写目录（例如 `D:\Apps\tailnet`），直接运行其中的 `tailnet.exe`；请整体保留解压目录，不要只移动单个文件。
+
+启动后：
+
+1. 在设置中选择网卡并保存。
+2. 完成 tailnet 登录后，将浏览器或应用的 HTTP 代理设置为 `http://127.0.0.1:7891`；支持 SOCKS5 的应用也可指向同一地址。
+
+> 如果仓库尚未发布 Release，或需要从源码验证，可按下一节本地构建。安装包和免安装 ZIP 都只包含程序文件，配置、Tailscale 状态、日志与界面偏好统一保存在 `%APPDATA%\tailnet`；卸载或删除解压目录不会自动删除该目录。免安装版如已开启开机自启，移动解压目录后原 HKCU Run 值仍指向旧路径（设置会显示为关闭）；请从新位置启动 `tailnet.exe` 并重新开启“开机自启”开关以写入当前路径。
 
 ### 本地构建
 
-需要 Windows 10/11 x64、PowerShell 7、Go 1.27.1、Flutter 3.50.1（stable）、Visual Studio 2022 的 C++ 桌面开发工作负载、已初始化的 `app/plugins/prism_ui` 子模块，以及 Inno Setup 6.3+（仅在构建安装包时需要）。完整环境与排查见 [docs/build.md](docs/build.md)。
+需要 Windows 10/11 x64、PowerShell 7、Go 1.27.1、Flutter 3.50.1（stable）、Visual Studio 2022 的 C++ 桌面开发工作负载、已初始化的 `app/plugins/prism_ui` 子模块，以及 Inno Setup 6.3+（仅构建安装包时需要；免安装 ZIP 不需要 Inno Setup）。完整环境与排查见 [docs/build.md](docs/build.md)。
 
 ```powershell
 git clone --recurse-submodules https://github.com/Gitidmask/tailnet.git
@@ -93,11 +99,12 @@ cd tailnet
 pwsh -NoProfile -File tool/build_windows.ps1
 ```
 
-脚本会检查 `go` 和 `flutter`、运行测试、构建 `tailnet-core.exe` 与 Flutter Windows Release、复制 core 到 Release 目录，并在未跳过安装包时调用 `iscc` 生成安装包（找不到 `iscc` 会明确报错）。
+脚本会检查 `go` 和 `flutter`、运行测试、构建 `tailnet-core.exe` 与 Flutter Windows Release、复制 core 到 Release 目录、校验 Release 目录并生成免安装 ZIP，最后在未跳过安装包时调用 `iscc` 生成安装包（找不到 `iscc` 会明确报错）。
 
 输出：
 
 - 便携目录：`app/build/windows/x64/runner/Release/`（包含 `tailnet.exe`、`tailnet-core.exe`、`tailnet-core-launcher.exe`、DLL 与 `data/`）。
+- 免安装 ZIP：`dist/tailnet-windows-x64-portable.zip`（由 `tool/package_portable.ps1` 生成；只包含 Release 目录中的程序文件，不包含 `unins000.*`）。
 - 安装包：`dist/tailnet-windows-x64-setup.exe`。
 
 常用参数：
@@ -109,8 +116,8 @@ pwsh -NoProfile -File tool/build_windows.ps1 -Configuration Release
 ```
 
 - `-SkipTests`：跳过 `go test ./...` 与 `flutter test`。
-- `-SkipInstaller`：不构建 Inno Setup 安装包，只生成便携目录。
-- `-Configuration Release`：默认且当前唯一支持的 Flutter Windows 构建配置；安装包只打包 Release 产物。
+- `-SkipInstaller`：不构建 Inno Setup 安装包，仍生成便携目录和免安装 ZIP。
+- `-Configuration Release`：默认且当前唯一支持的 Flutter Windows 构建配置；便携目录、免安装 ZIP 与安装包都只打包 Release 产物。
 
 找不到 `iscc` 时，未指定 `-SkipInstaller` 的构建会明确报错；安装 Inno Setup 6.3+ 或将 `ISCC.exe` 加入 `PATH` 后重试。
 
@@ -207,7 +214,7 @@ CLI 将 API JSON 输出到 stdout；缺失/过期会话、连接失败或非 2xx
 - **authKey 存储**：填写 `authKey` 后会以明文保存在 `%APPDATA%\tailnet\config.json`；v0.1 未接入 Windows 凭据管理器或 DPAPI。建议使用最小权限、可撤销或临时密钥，并用 Windows 账户权限保护数据目录。
 - **日志与密钥**：`tailnet-core.exe` 的 stdout 只输出启动就绪行；后续日志写入 stderr 和轮转的 `tailnet-core.log`，不会记录 authKey、控制 token、代理密码或密码文件内容。CLI 与错误信息也不打印 token。
 - **代码签名**：v0.1 构建未配置代码签名；Windows SmartScreen 可能对本地或 CI 产物发出提示。
-- **卸载数据**：卸载程序只移除程序文件，`%APPDATA%\tailnet` 保留；如不再需要，请手动删除该目录。
+- **卸载数据**：安装包卸载或删除免安装 ZIP 解压目录都只移除程序文件，`%APPDATA%\tailnet` 保留；如不再需要，请手动删除该目录。
 
 ## 开发与测试
 
@@ -242,9 +249,9 @@ Go 服务与 Flutter UI 的 HTTP/控制接口以 [docs/api-contract.md](docs/api
 - 面向 `main` 的 `pull_request`；
 - 手动 `workflow_dispatch`。
 
-工作流使用 `windows-2022`、Go `1.27.1` 和 Flutter `3.50.1`，缓存 Go 与 Flutter 依赖，依次执行 Go 测试/vet/build、Flutter analyze/test/build、复制 `tailnet-core.exe`、安装 Inno Setup（如缺少）、生成安装包，并上传名为 `tailnet-windows-x64` 的 artifact。并发组为 `windows-${{ github.ref }}`，单 job 超时为 60 分钟。
+工作流使用 `windows-2022`、Go `1.27.1` 和 Flutter `3.50.1`，缓存 Go 与 Flutter 依赖，依次执行 Go 测试/vet/build、Flutter analyze/test/build、复制 `tailnet-core.exe`、生成免安装 ZIP、安装 Inno Setup（如缺少）、生成安装包，并上传包含 `tailnet-windows-x64-setup.exe` 与 `tailnet-windows-x64-portable.zip` 的 `tailnet-windows-x64` artifact。并发组为 `windows-${{ github.ref }}`，单 job 超时为 60 分钟。
 
-推送非 fork 仓库的 `v*` tag 时，独立的 release job 会以 `contents: write` 权限创建 GitHub Release 并上传 `tailnet-windows-x64-setup.exe`。fork 仓库的 tag 仍会构建安装包，但会跳过 release job，避免只读的 fork token 导致发布失败；可在 Actions artifact 中下载产物。
+推送非 fork 仓库的 `v*` tag 时，独立的 release job 会以 `contents: write` 权限创建 GitHub Release，并同时上传 `tailnet-windows-x64-setup.exe` 与 `tailnet-windows-x64-portable.zip`。fork 仓库的 tag 仍会构建安装包与免安装 ZIP，但会跳过 release job，避免只读的 fork token 导致发布失败；可在 Actions artifact 中下载产物。
 
 ## 许可证
 

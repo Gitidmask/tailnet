@@ -25,6 +25,8 @@ $releaseLauncher = Join-Path $releaseDir 'tailnet-core-launcher.exe'
 $issPath = Join-Path $repoRoot 'packaging\windows\tailnet.iss'
 $distDir = Join-Path $repoRoot 'dist'
 $installerPath = Join-Path $distDir 'tailnet-windows-x64-setup.exe'
+$portableScript = Join-Path $PSScriptRoot 'package_portable.ps1'
+$portableZip = Join-Path $distDir 'tailnet-windows-x64-portable.zip'
 
 function Find-CommandPath {
     param(
@@ -158,6 +160,21 @@ if (-not (Test-Path -LiteralPath $releaseLauncher -PathType Leaf)) {
     throw "复制 tailnet-core-launcher.exe 失败：$releaseLauncher"
 }
 
+$pwsh = Join-Path $PSHOME 'pwsh.exe'
+if (-not (Test-Path -LiteralPath $pwsh -PathType Leaf)) {
+    throw "未找到 PowerShell 7 可执行文件：$pwsh"
+}
+New-Item -ItemType Directory -Force -Path $distDir | Out-Null
+Invoke-External -FilePath $pwsh -ArgumentList @(
+    '-NoProfile',
+    '-File',
+    $portableScript,
+    '-SourceDir',
+    $releaseDir,
+    '-OutputPath',
+    $portableZip
+) -WorkingDirectory $repoRoot -Description '构建免安装 ZIP'
+
 if ($SkipInstaller) {
     Write-Host '已跳过 Inno Setup 安装包（-SkipInstaller）。'
 } else {
@@ -179,6 +196,7 @@ if ($SkipInstaller) {
 Write-Host ''
 Write-Host 'Windows 构建完成：'
 Write-Host "  便携目录：$releaseDir"
+Write-Host "  免安装 ZIP：$portableZip"
 if ($SkipInstaller) {
     Write-Host '  安装包：已跳过（-SkipInstaller）'
 } else {

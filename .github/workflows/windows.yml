@@ -101,6 +101,17 @@ jobs:
           Copy-Item -LiteralPath $source -Destination (Join-Path $releaseDir 'tailnet-core.exe') -Force
           Copy-Item -LiteralPath $launcher -Destination (Join-Path $releaseDir 'tailnet-core-launcher.exe') -Force
 
+      - name: Build portable ZIP
+        shell: pwsh
+        run: |
+          $script = Join-Path $env:GITHUB_WORKSPACE 'tool\package_portable.ps1'
+          $releaseDir = Join-Path $env:GITHUB_WORKSPACE 'app\build\windows\x64\runner\Release'
+          $portableZip = Join-Path $env:GITHUB_WORKSPACE 'dist\tailnet-windows-x64-portable.zip'
+          pwsh -NoProfile -File $script -SourceDir $releaseDir -OutputPath $portableZip
+          if ($LASTEXITCODE -ne 0) {
+            throw "Portable ZIP packaging failed with exit code $LASTEXITCODE."
+          }
+
       - name: Ensure Inno Setup
         shell: pwsh
         run: |
@@ -141,7 +152,9 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: tailnet-windows-x64
-          path: dist/tailnet-windows-x64-setup.exe
+          path: |
+            dist/tailnet-windows-x64-setup.exe
+            dist/tailnet-windows-x64-portable.zip
           if-no-files-found: error
           retention-days: 14
 
@@ -163,6 +176,8 @@ jobs:
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          files: artifacts/tailnet-windows-x64-setup.exe
+          files: |
+            artifacts/tailnet-windows-x64-setup.exe
+            artifacts/tailnet-windows-x64-portable.zip
           fail_on_unmatched_files: true
           generate_release_notes: true

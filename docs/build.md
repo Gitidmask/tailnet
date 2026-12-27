@@ -1,6 +1,6 @@
 # 构建、打包与 CI
 
-本文说明 `tailnet` v0.1 的 Windows 本地构建、Inno Setup 打包和 GitHub Actions 工作流。项目当前版本为 `0.1.1`。
+本文说明 `tailnet` v0.1 的 Windows 本地构建、免安装 ZIP、Inno Setup 打包和 GitHub Actions 工作流。项目当前版本为 `0.1.1`。
 
 ## 前置环境
 
@@ -11,7 +11,7 @@
 | Go | 1.27.1（CI 固定版本；至少满足 `core/go.mod`） | 构建 `tailnet-core.exe` |
 | Flutter | 3.50.1（stable，CI 固定版本） | 构建 `tailnet.exe` |
 | Visual Studio 2022 | “使用 C++ 的桌面开发”工作负载 | 提供 MSVC、Windows SDK、CMake 工具 |
-| Inno Setup | 6.3 及以上（建议最新 6.x） | 编译 `packaging/windows/tailnet.iss` |
+| Inno Setup | 6.3 及以上（建议最新 6.x） | 编译 `packaging/windows/tailnet.iss`（仅构建安装包时需要） |
 | Git | 任意较新版本 | 获取代码与 `app/plugins/prism_ui` 子模块 |
 
 ### 环境安装要点
@@ -81,14 +81,15 @@ pwsh -NoProfile -File tool/build_windows.ps1
 4. 在 `app/` 中运行 `flutter pub get`、`flutter test`（除非指定 `-SkipTests`）和 `flutter build windows --release`。
 5. 把 `core/build/tailnet-core.exe` 与 `core/build/tailnet-core-launcher.exe` 复制到
    `app/build/windows/x64/runner/Release/`。
-6. 查找 `iscc` 并编译 `packaging/windows/tailnet.iss`，生成 `dist/tailnet-windows-x64-setup.exe`。
+6. 调用 `tool/package_portable.ps1` 校验 `app/build/windows/x64/runner/Release/`，生成 `dist/tailnet-windows-x64-portable.zip`。
+7. 未指定 `-SkipInstaller` 时，查找 `iscc` 并编译 `packaging/windows/tailnet.iss`，生成 `dist/tailnet-windows-x64-setup.exe`。
 
 ### 脚本参数
 
 | 参数 | 默认 | 说明 |
 | --- | --- | --- |
 | `-SkipTests` | 关闭 | 跳过 `go test ./...` 与 `flutter test` |
-| `-SkipInstaller` | 关闭 | 跳过 Inno Setup，只保留便携目录 |
+| `-SkipInstaller` | 关闭 | 跳过 Inno Setup；保留便携目录，并照常生成免安装 ZIP |
 | `-Configuration` | `Release` | Release 构建配置；当前脚本只接受 `Release`，与安装包路径和发布流程一致 |
 
 示例：
@@ -96,6 +97,14 @@ pwsh -NoProfile -File tool/build_windows.ps1
 ```powershell
 pwsh -NoProfile -File tool/build_windows.ps1 -SkipTests
 pwsh -NoProfile -File tool/build_windows.ps1 -SkipInstaller
+```
+
+只重新生成免安装 ZIP（不重新编译 Go/Flutter）：
+
+```powershell
+pwsh -NoProfile -File tool/package_portable.ps1 `
+  -SourceDir app\build\windows\x64\runner\Release `
+  -OutputPath dist\tailnet-windows-x64-portable.zip
 ```
 
 ### 手动执行等价步骤
@@ -122,6 +131,10 @@ Copy-Item -LiteralPath ..\core\build\tailnet-core-launcher.exe `
   -Destination build\windows\x64\runner\Release\tailnet-core-launcher.exe -Force
 Pop-Location
 
+pwsh -NoProfile -File tool/package_portable.ps1 `
+  -SourceDir app\build\windows\x64\runner\Release `
+  -OutputPath dist\tailnet-windows-x64-portable.zip
+
 iscc packaging/windows/tailnet.iss
 ```
 
@@ -130,6 +143,7 @@ iscc packaging/windows/tailnet.iss
 - `go build -o build/tailnet-core.exe` 中的 `build` 是相对于 `core/` 的路径，最终文件是 `core/build/tailnet-core.exe`。不要在 `core/` 内再写 `-o core/build/...`，否则会变成 `core/core/build/...`。
 - `tailnet-core.exe` 与 `tailnet-core-launcher.exe` 必须一起复制到 `app/build/windows/x64/runner/Release/`；桌面端优先通过 launcher 隐藏启动 core，缺少 core 或 launcher 都会导致应用无法启动 sidecar。
 - 不运行 `flutter build windows --release` 就无法生成 `app/build/windows/x64/runner/Release/`，Inno Setup 会因找不到源文件失败。
+- 免安装 ZIP 只打包 `app/build/windows/x64/runner/Release/` 的现有内容；手工执行时必须先完成 core 复制，再运行 `tool/package_portable.ps1`，否则会因缺少 `tailnet-core.exe` 或 `tailnet-core-launcher.exe` 失败。
 
 ## 构建产物
 
@@ -143,9 +157,20 @@ iscc packaging/windows/tailnet.iss
 - Flutter 与插件的 DLL；
 - `data/`：Flutter 资源、AOT 库和应用数据。
 
+### 免安装 ZIP
+
+`tool/package_portable.ps1` 将 `app/build/windows/x64/runner/Release/` 打包为 `dist/tailnet-windows-x64-portable.zip`，打包前后会做以下校验：
+
+- 打包前检查 Release 目录中必需的文件与目录：`tailnet.exe`、`tailnet-core.exe`、`tailnet-core-launcher.exe`、`flutter_windows.dll`、`data/app.so`、`data/icudtl.dat`、`data/flutter_assets`；
+- 打包后重新打开 ZIP，确认上述必需条目全部存在；
+- 拒绝包含 Inno Setup 卸载器 `unins000.exe` / `unins000.dat` 的产物；
+- 输出 `Portable ZIP`、`entries` 与 `bytes`，用于本地核对和 CI 日志。
+
+免安装 ZIP 是 Release 目录的直接压缩包，不包含安装器或卸载器。解压到任意可写目录后直接运行 `tailnet.exe` 即可；配置、Tailscale 状态、日志与界面偏好默认仍写入 `%APPDATA%\tailnet`，移动或删除解压目录不会删除该数据目录。需要重新生成时可单独运行 `tool/package_portable.ps1`（见上一节示例）。
+
 ### Inno Setup 安装包
 
-`packaging/windows/tailnet.iss` 负责打包上述整个 Release 目录：
+`packaging/windows/tailnet.iss` 负责打包 `app/build/windows/x64/runner/Release/` 整个目录：
 
 - `AppName=tailnet`、`AppVersion=0.1.1`、`AppPublisher=tailnet`；
 - `PrivilegesRequired=lowest`，`DefaultDirName={localappdata}\Programs\tailnet`，按当前用户安装，无需管理员权限；
@@ -157,12 +182,15 @@ iscc packaging/windows/tailnet.iss
 
 `.iss` 通过 `AddBackslash(SourcePath) + "..\.."` 推导出仓库根目录，源目录、图标和输出目录均使用完整路径，因此可从任意工作目录调用；在仓库根目录执行 `iscc packaging/windows/tailnet.iss` 即可。安装包不包含额外下载步骤；`tailnet-core.exe` 与 `tailnet-core-launcher.exe` 必须已经在 Release 目录中。
 
+安装包与免安装 ZIP 是两个独立产物：安装包提供安装/卸载与快捷方式，免安装 ZIP 仅需解压即可运行，二者不会互相包含。
+
 版本升级时，请同步检查以下位置，避免安装包、文件属性与 API 版本不一致：
 
 - `app/windows/runner/Runner.rc`（Windows 文件版本资源，当前为 `0.1.1`）；
 - `packaging/windows/tailnet.iss`（`AppVersion`，当前为 `0.1.1`）；
 - `docs/api-contract.md` 中的版本字段；
 - `app/pubspec.yaml`（Flutter 构建版本，需与发布元数据保持一致；该文件由 UI 侧维护）。
+- `tool/package_portable.ps1` 中的 Release 必需条目列表（若 Flutter 输出运行库或资源路径变化）。
 
 ## GitHub Actions
 
@@ -185,16 +213,17 @@ iscc packaging/windows/tailnet.iss
 4. 在 `core/` 执行 `go test ./...`、`go vet ./...` 和 Go 构建（`tailnet-core.exe` 与 `tailnet-core-launcher.exe`）；
 5. 在 `app/` 执行 `flutter pub get`、`flutter analyze`、`flutter test`、`flutter build windows --release`；
 6. 复制 `core/build/tailnet-core.exe` 与 `core/build/tailnet-core-launcher.exe` 到 `app/build/windows/x64/runner/Release/`；
-7. 检查 `iscc`；不存在时执行 `choco install innosetup -y --no-progress`，并确保 Inno Setup 目录进入后续步骤的 `PATH`；
-8. 执行 `iscc packaging/windows/tailnet.iss`；
-9. 使用 `actions/upload-artifact@v4` 上传 `dist/tailnet-windows-x64-setup.exe`，artifact 名称为 `tailnet-windows-x64`，`if-no-files-found: error`。
+7. 执行 `tool/package_portable.ps1 -SourceDir app/build/windows/x64/runner/Release -OutputPath dist/tailnet-windows-x64-portable.zip`，生成并校验免安装 ZIP；
+8. 检查 `iscc`；不存在时执行 `choco install innosetup -y --no-progress`，并确保 Inno Setup 目录进入后续步骤的 `PATH`；
+9. 执行 `iscc packaging/windows/tailnet.iss`；
+10. 使用 `actions/upload-artifact@v4` 上传 `dist/tailnet-windows-x64-setup.exe` 与 `dist/tailnet-windows-x64-portable.zip`，artifact 名称为 `tailnet-windows-x64`，`if-no-files-found: error`。
 
 ### 发布 job
 
 只有 `push` 且引用为 `refs/tags/v*`、并且当前仓库不是 fork 时才会运行：
 
 1. 下载 `tailnet-windows-x64` artifact；
-2. 使用 `softprops/action-gh-release@v2` 创建 GitHub Release，上传安装包并自动生成 release notes。
+2. 使用 `softprops/action-gh-release@v2` 创建 GitHub Release，同时上传 `tailnet-windows-x64-setup.exe` 与 `tailnet-windows-x64-portable.zip`，并自动生成 release notes；`fail_on_unmatched_files: true` 会确保缺少任一产物时发布失败。
 
 普通推送、Pull Request 和 `workflow_dispatch` 不会创建 Release。fork 仓库即使推送 `v*` tag，也会执行构建并上传 artifact，但会跳过 release job，避免 fork 的只读 `GITHUB_TOKEN` 让发布步骤失败；需要发布时请在具备写权限的上游仓库触发，或手动下载 artifact。
 
@@ -253,6 +282,14 @@ git submodule update --init --recursive
 
 确认已经完成 `flutter build windows --release`，并且 `app/build/windows/x64/runner/Release/tailnet.exe` 与 `tailnet-core.exe` 存在。检查是否误用了 `Debug` 或 `Profile` 输出目录；当前 `.iss` 只打包 `Release`。
 
+### 免安装 ZIP 打包或校验失败
+
+`tool/package_portable.ps1` 在打包前检查 Release 目录，并在打包后重新读取 ZIP 校验必需条目：
+
+- 报 `Release directory is missing required item: ...`：确认已完成 `flutter build windows --release`，并把 `tailnet-core.exe`、`tailnet-core-launcher.exe` 复制到 `app/build/windows/x64/runner/Release/`；若缺少 `data/flutter_assets` 等 Flutter 产物，重新执行 `flutter build windows --release`。
+- 报 `Portable ZIP must not contain Inno Setup uninstaller files.`：源目录混入了 `unins000.exe` 或 `unins000.dat`，清理源目录后重新生成。
+- 报 `Portable ZIP is missing required entry: ...`：重新运行脚本；若持续失败，检查目标磁盘剩余空间及 `Compress-Archive` 的报错。
+
 ### `flutter pub get`、Go 模块下载或子模块拉取超时
 
 在当前终端临时设置代理环境变量（示例地址仅作占位）：
@@ -268,6 +305,8 @@ $env:HTTPS_PROXY = 'http://proxy.example.com:8080'
 
 检查 `core/build/tailnet-core.exe` 与 `core/build/tailnet-core-launcher.exe` 是否生成，以及是否复制到 `app/build/windows/x64/runner/Release/`。脚本在复制后会校验文件存在；如果手工执行，必须在运行 `iscc` 之前完成复制。
 
+同一检查也适用于免安装 ZIP：`tool/package_portable.ps1` 会在缺少 core 或 launcher 时直接失败，不会产出残缺 ZIP。
+
 ### 安装/覆盖时提示文件被占用
 
 先退出 `tailnet.exe`，并确认托盘中没有残留进程。`.iss` 已开启 `CloseApplications=yes`，但被杀毒软件、外部调试器或手动启动的 `tailnet-core.exe` 锁定的文件仍可能阻止覆盖。结束相关进程或重启后再安装。
@@ -276,7 +315,8 @@ $env:HTTPS_PROXY = 'http://proxy.example.com:8080'
 
 - 检查 Go/Flutter 固定版本是否可在 `windows-2022` 下载，以及 `core/go.sum`、`app/pubspec.lock` 是否已提交；
 - 检查 `choco install innosetup -y --no-progress` 步骤的输出；若 runner 已预装但不在 `PATH`，脚本会使用默认路径并追加到 `GITHUB_PATH`；
-- 检查 artifact 上传路径 `dist/tailnet-windows-x64-setup.exe` 是否与 `.iss` 的 `OutputDir` / `OutputBaseFilename` 一致；
+- 检查 artifact 上传路径 `dist/tailnet-windows-x64-setup.exe` 是否与 `.iss` 的 `OutputDir` / `OutputBaseFilename` 一致，以及 `dist/tailnet-windows-x64-portable.zip` 是否由 `Build portable ZIP` 步骤生成；
+- 如果 Release 缺少免安装 ZIP，确认 `Build portable ZIP`、`Upload Windows installer` 与 `Publish GitHub Release` 三处的文件名均为 `tailnet-windows-x64-portable.zip`；
 - 如果 fork 仓库的 tag 没有生成 Release，这是设计行为：查看 `Build Windows x64` job 的 artifact，或在上游非 fork 仓库触发。
 
 ### 本地代理端口被占用

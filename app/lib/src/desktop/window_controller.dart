@@ -1,7 +1,7 @@
 import 'dart:async';
-import 'dart:ui' show Color, Offset, Rect, Size;
 
 import 'package:flutter/foundation.dart';
+import 'package:flutter/widgets.dart';
 import 'package:screen_retriever/screen_retriever.dart';
 import 'package:tailnet/src/desktop/window_geometry.dart';
 import 'package:tailnet/src/models/preferences.dart';
@@ -119,26 +119,46 @@ class AppWindowController with wm.WindowListener implements WindowController {
         backgroundColor: const Color(0x00000000),
       ),
       () {
-        unawaited(controller._onReady(resolved, startMinimized));
+        controller._onReady(resolved, startMinimized);
       },
     );
     controller._maximized.value = await wm.windowManager.isMaximized();
     return controller;
   }
 
-  Future<void> _onReady(WindowGeometry? geometry, bool startMinimized) async {
+  void _onReady(WindowGeometry? geometry, bool startMinimized) {
     if (_destroyed) {
       return;
     }
-    try {
-      if (geometry != null) {
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      unawaited(_applyInitialVisibility(geometry, startMinimized));
+    });
+  }
+
+  Future<void> _applyInitialVisibility(
+    WindowGeometry? geometry,
+    bool startMinimized,
+  ) async {
+    if (_destroyed) {
+      return;
+    }
+    if (geometry != null) {
+      try {
         await wm.windowManager.setBounds(geometry.rect);
-      }
-      if (startMinimized) {
-        _visible.value = false;
+      } catch (_) {}
+    }
+    if (_destroyed) {
+      return;
+    }
+    if (startMinimized) {
+      _visible.value = false;
+      try {
         await wm.windowManager.setSkipTaskbar(true);
-        return;
-      }
+        await wm.windowManager.hide();
+      } catch (_) {}
+      return;
+    }
+    try {
       await _showInternal();
     } catch (_) {}
   }

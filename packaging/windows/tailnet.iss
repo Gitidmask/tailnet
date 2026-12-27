@@ -1,5 +1,5 @@
 #define AppName "tailnet"
-#define AppVersion "0.1.0"
+#define AppVersion "0.1.1"
 #define AppPublisher "tailnet"
 #define AppExeName "tailnet.exe"
 #define ProjectRoot AddBackslash(SourcePath) + "..\.."

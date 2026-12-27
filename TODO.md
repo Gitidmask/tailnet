@@ -23,7 +23,7 @@ P0 面向 v0.1 收尾；P1 面向 v0.2。参考实现仅作为设计参考：`Op
 
 ## P0（v0.1）
 
-- [~] **P0-1 代理转发加固**（来源：tailsocks）
+- [x] **P0-1 代理转发加固**（来源：tailsocks）
   - 范围：`core/internal/proxy`、`core/internal/server`（按实际包名）。
   - 内容：CONNECT 先拨号再 Hijack、无端口默认 443、Hijack 后重放 `brw.Reader.Buffered()`、
     双向复制支持 `CloseWrite` 半关闭；`httputil.ReverseProxy` 使用 `Rewrite`（不泄漏
@@ -33,15 +33,15 @@ P0 面向 v0.1 收尾；P1 面向 v0.2。参考实现仅作为设计参考：`Op
     关闭使用 5s 超时 `Shutdown`。
   - 验收：单测覆盖 CONNECT 已缓冲字节重放、半关闭、无上述 header 泄漏、origin-form 400、
     SSE/WebSocket 流式转发；`go test ./...` 全绿。
-  - 状态：已通知 Go worker，等待验收。
+  - 状态：已完成并验收。
 
-- [~] **P0-2 短名 MagicDNS 回退**（来源：Tailscale issue #22778）
+- [x] **P0-2 短名 MagicDNS 回退**（来源：Tailscale issue #22778）
   - 范围：`core/internal/runtime` 的 `UserDialPlan` 封装。
   - 内容：受限于锁定的 2026-08 `metacubex/tailscale` fork，userspace 对 Tailscale Service
     短名解析可能失败；当 host 不含 `.` 且 `MagicDNSSuffix` 非空时，原始计划失败后用
     `host + "." + MagicDNSSuffix` 再试一次，仍走同一 tailnet-only/allowPublic 策略。
   - 验收：单测覆盖短名失败后补全 FQDN 成功、补全后仍不符合策略时拒绝、普通 FQDN 不受影响。
-  - 状态：已通知 Go worker，等待验收。
+  - 状态：已完成并验收。
 
 - [ ] **P0-3 Exit node 能力与下拉选择**（来源：sing-box）
   - 范围：`docs/api-contract.md`、`core/internal/runtime`、`app/lib` 状态/设置/设备页。

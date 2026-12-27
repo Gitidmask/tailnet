@@ -50,6 +50,13 @@ class TailnetController extends Notifier<AppState> {
     return '$error';
   }
 
+  CoreStatus _normalizeStatus(CoreStatus status) {
+    if (status.state == CoreState.running && status.authUrl.isNotEmpty) {
+      return status.copyWith(authUrl: '');
+    }
+    return status;
+  }
+
   Future<void> _bootstrap() async {
     if (_disposed) {
       return;
@@ -108,16 +115,25 @@ class TailnetController extends Notifier<AppState> {
       return;
     }
     CoreStatus? status;
+    CoreHealth? health;
     SettingsResponse? settings;
     List<InterfaceInfo>? interfaces;
     String? statusError;
+    String? healthError;
     String? settingsError;
     await Future.wait([
       () async {
         try {
-          status = await session.api.fetchStatus();
+          status = _normalizeStatus(await session.api.fetchStatus());
         } catch (error) {
           statusError = _messageOf(error);
+        }
+      }(),
+      () async {
+        try {
+          health = await session.api.fetchHealth();
+        } catch (error) {
+          healthError = _messageOf(error);
         }
       }(),
       () async {
@@ -139,9 +155,11 @@ class TailnetController extends Notifier<AppState> {
     state = state.copyWith(
       phase: AppPhase.ready,
       status: status ?? state.status,
+      health: health ?? state.health,
       settings: settings ?? state.settings,
       interfaces: interfaces ?? state.interfaces,
       statusError: statusError ?? settingsError,
+      healthError: healthError,
     );
   }
 
@@ -174,20 +192,43 @@ class TailnetController extends Notifier<AppState> {
     }
     _polling = true;
     try {
-      final status = await api.fetchStatus();
+      CoreStatus? status;
+      CoreHealth? health;
+      String? statusError;
+      String? healthError;
+      await Future.wait([
+        () async {
+          try {
+            status = _normalizeStatus(await api.fetchStatus());
+          } catch (error) {
+            statusError = _messageOf(error);
+          }
+        }(),
+        () async {
+          try {
+            health = await api.fetchHealth();
+          } catch (error) {
+            healthError = _messageOf(error);
+          }
+        }(),
+      ]);
       if (_disposed || generation != _generation) {
         return;
       }
-      state = state.copyWith(
-        status: status,
-        settings: state.settings?.copyWith(config: status.config),
-        statusError: null,
-      );
-    } catch (error) {
-      if (_disposed || generation != _generation) {
-        return;
+      if (status != null) {
+        state = state.copyWith(
+          status: status,
+          settings: state.settings?.copyWith(config: status!.config),
+          health: health ?? state.health,
+          statusError: null,
+          healthError: healthError,
+        );
+      } else {
+        state = state.copyWith(
+          statusError: statusError ?? state.statusError,
+          healthError: healthError ?? state.healthError,
+        );
       }
-      state = state.copyWith(statusError: _messageOf(error));
     } finally {
       _polling = false;
     }
@@ -200,14 +241,31 @@ class TailnetController extends Notifier<AppState> {
     }
     final generation = _generation;
     try {
-      final status = await api.fetchStatus();
+      CoreStatus? status;
+      CoreHealth? health;
+      String? healthError;
+      await Future.wait([
+        () async {
+          status = _normalizeStatus(await api.fetchStatus());
+        }(),
+        () async {
+          try {
+            health = await api.fetchHealth();
+          } catch (error) {
+            healthError = _messageOf(error);
+          }
+        }(),
+      ]);
+      final fetched = status!;
       if (_disposed || generation != _generation) {
         return;
       }
       state = state.copyWith(
-        status: status,
-        settings: state.settings?.copyWith(config: status.config),
+        status: fetched,
+        health: health ?? state.health,
+        settings: state.settings?.copyWith(config: fetched.config),
         statusError: null,
+        healthError: healthError,
       );
     } catch (error) {
       if (_disposed || generation != _generation) {
@@ -262,14 +320,18 @@ class TailnetController extends Notifier<AppState> {
       throw const ApiException('后台服务尚未就绪');
     }
     final generation = _generation;
-    final status = await api.setExitNode(exitNode);
+    final status = _normalizeStatus(await api.setExitNode(exitNode));
     if (_disposed || generation != _generation) {
       return;
     }
     state = state.copyWith(
       status: status,
       settings: state.settings?.copyWith(config: status.config),
+      statusError: null,
     );
+    try {
+      await refreshStatus();
+    } catch (_) {}
   }
 
   Future<void> saveSettings(Map<String, Object?> patch) async {
@@ -278,7 +340,7 @@ class TailnetController extends Notifier<AppState> {
       throw const ApiException('后台服务尚未就绪');
     }
     final generation = _generation;
-    final status = await api.updateSettings(patch);
+    final status = _normalizeStatus(await api.updateSettings(patch));
     if (_disposed || generation != _generation) {
       return;
     }

@@ -155,7 +155,7 @@ void main() {
       Map<String, String>? capturedEnvironment;
       final sidecar = Sidecar(
         executable: 'D:/app/tailnet-core.exe',
-        exists: (_) => true,
+        exists: (path) => path == 'D:/app/tailnet-core.exe',
         environment: {
           'TAILNET_DATA_DIR': tempDir.path,
           'TAILNET_CONTROL_TOKEN': 'stale',
@@ -196,11 +196,36 @@ void main() {
       await sidecar.stop();
     });
 
+    test('prefers the sibling launcher executable when present', () async {
+      final fake = FakeSidecarProcess();
+      String? capturedExecutable;
+      final launcher = p.normalize('D:/app/tailnet-core-launcher.exe');
+      final sidecar = Sidecar(
+        executable: 'D:/app/tailnet-core.exe',
+        exists: (_) => true,
+        environment: {'TAILNET_DATA_DIR': tempDir.path},
+        processStarter: (executable, arguments, environment) async {
+          capturedExecutable = executable;
+          return fake;
+        },
+      );
+
+      final startFuture = sidecar.start();
+      await Future<void>.delayed(const Duration(milliseconds: 5));
+      fake.emitStdout(
+        'TAILNET_READY {"control":"127.0.0.1:54321","proxy":"127.0.0.1:7891"}',
+      );
+      await startFuture;
+
+      expect(capturedExecutable, launcher);
+      await sidecar.stop();
+    });
+
     test('ignores non-READY stdout lines before the READY line', () async {
       final fake = FakeSidecarProcess();
       final sidecar = Sidecar(
         executable: 'D:/app/tailnet-core.exe',
-        exists: (_) => true,
+        exists: (path) => path == 'D:/app/tailnet-core.exe',
         environment: {'TAILNET_DATA_DIR': tempDir.path},
         processStarter: (executable, arguments, environment) async => fake,
       );
@@ -285,7 +310,7 @@ void main() {
     test('reports process start failures with the executable path', () async {
       final sidecar = Sidecar(
         executable: 'D:/app/tailnet-core.exe',
-        exists: (_) => true,
+        exists: (path) => path == 'D:/app/tailnet-core.exe',
         environment: {'TAILNET_DATA_DIR': tempDir.path},
         processStarter: (executable, arguments, environment) async {
           throw ProcessException(executable, arguments, '拒绝访问', 2);
@@ -370,7 +395,7 @@ void main() {
       });
       sidecar = Sidecar(
         executable: 'D:/app/tailnet-core.exe',
-        exists: (_) => true,
+        exists: (path) => path == 'D:/app/tailnet-core.exe',
         environment: {'TAILNET_DATA_DIR': tempDir.path},
         shutdownTimeout: shutdownTimeout,
         processStarter: (executable, arguments, environment) async => fake,
@@ -414,7 +439,7 @@ void main() {
       final fake = FakeSidecarProcess()..ignoreShutdown = true;
       final sidecar = Sidecar(
         executable: 'D:/app/tailnet-core.exe',
-        exists: (_) => true,
+        exists: (path) => path == 'D:/app/tailnet-core.exe',
         environment: {'TAILNET_DATA_DIR': tempDir.path},
         shutdownTimeout: const Duration(milliseconds: 50),
         processStarter: (executable, arguments, environment) async => fake,

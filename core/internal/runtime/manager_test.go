@@ -418,7 +418,7 @@ func TestManagerUnconfigured(t *testing.T) {
 	if status.Interface.Name != "" || status.Interface.Available || status.Interface.Index != 0 {
 		t.Fatalf("unconfigured Interface = %+v", status.Interface)
 	}
-	if status.Config != cfg || status.DataDir == "" || status.ConfigPath != store.Path() || status.Version != config.Version {
+	if !reflect.DeepEqual(status.Config, cfg) || status.DataDir == "" || status.ConfigPath != store.Path() || status.Version != config.Version {
 		t.Fatalf("unconfigured metadata = %+v", status)
 	}
 	if status.Addresses == nil || status.Health == nil || status.Routes == nil || status.Peers == nil {
@@ -526,7 +526,7 @@ func TestManagerStartStatusPrefsLoginPingLogoutStop(t *testing.T) {
 	if !status.Interface.Available || status.Interface.Name != "Ethernet" || status.Interface.Index != 12 {
 		t.Fatalf("status interface = %+v", status.Interface)
 	}
-	if status.Config != cfg || status.DataDir == "" || status.ConfigPath != store.Path() || status.Version != config.Version {
+	if !reflect.DeepEqual(status.Config, cfg) || status.DataDir == "" || status.ConfigPath != store.Path() || status.Version != config.Version {
 		t.Fatalf("status metadata mismatch: %+v", status)
 	}
 

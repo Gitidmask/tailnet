@@ -70,14 +70,17 @@ pwsh -NoProfile -File tool/build_windows.ps1
 
 1. 检查 `go` 和 `flutter` 是否存在。
 2. 运行 `go test ./...`（除非指定 `-SkipTests`）。
-3. 在 `core/` 中构建 `core/build/tailnet-core.exe`：
+3. 在 `core/` 中构建 `core/build/tailnet-core.exe`（控制台子系统，供服务与 CLI 使用）和
+   `core/build/tailnet-core-launcher.exe`（GUI 子系统，供桌面端隐藏控制台启动）：
 
    ```powershell
-   go build -trimpath -ldflags "-s -w -H=windowsgui" -o build/tailnet-core.exe ./cmd/tailnet-core
+   go build -trimpath -ldflags "-s -w" -o build/tailnet-core.exe ./cmd/tailnet-core
+   go build -trimpath -ldflags "-s -w -H=windowsgui" -o build/tailnet-core-launcher.exe ./cmd/tailnet-core-launcher
    ```
 
 4. 在 `app/` 中运行 `flutter pub get`、`flutter test`（除非指定 `-SkipTests`）和 `flutter build windows --release`。
-5. 把 `core/build/tailnet-core.exe` 复制到 `app/build/windows/x64/runner/Release/tailnet-core.exe`。
+5. 把 `core/build/tailnet-core.exe` 与 `core/build/tailnet-core-launcher.exe` 复制到
+   `app/build/windows/x64/runner/Release/`。
 6. 查找 `iscc` 并编译 `packaging/windows/tailnet.iss`，生成 `dist/tailnet-windows-x64-setup.exe`。
 
 ### 脚本参数
@@ -104,7 +107,8 @@ Push-Location core
 go test ./...
 go vet ./...
 New-Item -ItemType Directory -Force -Path build | Out-Null
-go build -trimpath -ldflags "-s -w -H=windowsgui" -o build/tailnet-core.exe ./cmd/tailnet-core
+go build -trimpath -ldflags "-s -w" -o build/tailnet-core.exe ./cmd/tailnet-core
+go build -trimpath -ldflags "-s -w -H=windowsgui" -o build/tailnet-core-launcher.exe ./cmd/tailnet-core-launcher
 Pop-Location
 
 Push-Location app
@@ -114,6 +118,8 @@ flutter test
 flutter build windows --release
 Copy-Item -LiteralPath ..\core\build\tailnet-core.exe `
   -Destination build\windows\x64\runner\Release\tailnet-core.exe -Force
+Copy-Item -LiteralPath ..\core\build\tailnet-core-launcher.exe `
+  -Destination build\windows\x64\runner\Release\tailnet-core-launcher.exe -Force
 Pop-Location
 
 iscc packaging/windows/tailnet.iss
@@ -122,7 +128,7 @@ iscc packaging/windows/tailnet.iss
 注意：
 
 - `go build -o build/tailnet-core.exe` 中的 `build` 是相对于 `core/` 的路径，最终文件是 `core/build/tailnet-core.exe`。不要在 `core/` 内再写 `-o core/build/...`，否则会变成 `core/core/build/...`。
-- `tailnet-core.exe` 必须先复制到 `app/build/windows/x64/runner/Release/`，否则安装包会缺少 sidecar，应用启动后无法连接 core。
+- `tailnet-core.exe` 与 `tailnet-core-launcher.exe` 必须一起复制到 `app/build/windows/x64/runner/Release/`；桌面端优先通过 launcher 隐藏启动 core，缺少 core 或 launcher 都会导致应用无法启动 sidecar。
 - 不运行 `flutter build windows --release` 就无法生成 `app/build/windows/x64/runner/Release/`，Inno Setup 会因找不到源文件失败。
 
 ## 构建产物
@@ -132,7 +138,8 @@ iscc packaging/windows/tailnet.iss
 `app/build/windows/x64/runner/Release/` 包含运行所需的完整文件：
 
 - `tailnet.exe`：Flutter 桌面端；
-- `tailnet-core.exe`：Go core；
+- `tailnet-core.exe`：Go core（同时支持终端 CLI `status` / `logout`）；
+- `tailnet-core-launcher.exe`：桌面端隐藏控制台启动器；
 - Flutter 与插件的 DLL；
 - `data/`：Flutter 资源、AOT 库和应用数据。
 
@@ -148,7 +155,7 @@ iscc packaging/windows/tailnet.iss
 - 使用 Flutter 默认图标 `app/windows/runner/resources/app_icon.ico`；
 - `OutputDir={#ProjectRoot}\dist`，`OutputBaseFilename=tailnet-windows-x64-setup`，最终产物为仓库根目录下的 `dist/tailnet-windows-x64-setup.exe`。
 
-`.iss` 通过 `AddBackslash(SourcePath) + "..\.."` 推导出仓库根目录，源目录、图标和输出目录均使用完整路径，因此可从任意工作目录调用；在仓库根目录执行 `iscc packaging/windows/tailnet.iss` 即可。安装包不包含额外下载步骤；`tailnet-core.exe` 必须已经在 Release 目录中。
+`.iss` 通过 `AddBackslash(SourcePath) + "..\.."` 推导出仓库根目录，源目录、图标和输出目录均使用完整路径，因此可从任意工作目录调用；在仓库根目录执行 `iscc packaging/windows/tailnet.iss` 即可。安装包不包含额外下载步骤；`tailnet-core.exe` 与 `tailnet-core-launcher.exe` 必须已经在 Release 目录中。
 
 版本升级时，请同步检查以下位置，避免安装包、文件属性与 API 版本不一致：
 
@@ -175,9 +182,9 @@ iscc packaging/windows/tailnet.iss
 1. `actions/checkout@v4`，启用 `submodules: recursive`；
 2. `actions/setup-go@v5`，Go `1.27.1`，缓存键依赖 `core/go.sum`；
 3. `subosito/flutter-action@v2`，Flutter `3.50.1`、stable 渠道、启用缓存；
-4. 在 `core/` 执行 `go test ./...`、`go vet ./...` 和 Go 构建；
+4. 在 `core/` 执行 `go test ./...`、`go vet ./...` 和 Go 构建（`tailnet-core.exe` 与 `tailnet-core-launcher.exe`）；
 5. 在 `app/` 执行 `flutter pub get`、`flutter analyze`、`flutter test`、`flutter build windows --release`；
-6. 复制 `core/build/tailnet-core.exe` 到 `app/build/windows/x64/runner/Release/tailnet-core.exe`；
+6. 复制 `core/build/tailnet-core.exe` 与 `core/build/tailnet-core-launcher.exe` 到 `app/build/windows/x64/runner/Release/`；
 7. 检查 `iscc`；不存在时执行 `choco install innosetup -y --no-progress`，并确保 Inno Setup 目录进入后续步骤的 `PATH`；
 8. 执行 `iscc packaging/windows/tailnet.iss`；
 9. 使用 `actions/upload-artifact@v4` 上传 `dist/tailnet-windows-x64-setup.exe`，artifact 名称为 `tailnet-windows-x64`，`if-no-files-found: error`。
@@ -219,6 +226,15 @@ Go 命令必须在 `core/` 目录执行，因为 Go module 位于 `core/go.mod`�
 
 运行 `flutter doctor -v` 查看具体缺失组件。到 Visual Studio Installer 确认已安装“使用 C++ 的桌面开发”、MSVC v143 和 Windows 10/11 SDK。修改后重新打开终端；必要时执行 `flutter clean` 再 `flutter pub get`。
 
+### `Building with plugins requires symlink support`
+
+Flutter 会在 `app/windows/flutter/ephemeral/.plugin_symlinks/` 下为 Windows 插件创建符号链接。普通用户创建符号链接需要 Windows 开发者模式，或以管理员身份运行终端：
+
+1. 打开“设置 → 系统 → 开发者选项”，启用“开发人员模式”（Windows 10 版本不低于 14972）。
+2. 或在已提升权限的终端中执行构建。
+
+CI 的 `windows-2022` runner 具备所需权限；此限制只影响未启用开发者模式的本地普通用户终端。
+
 ### 找不到 `app/plugins/prism_ui` 或插件注册失败
 
 子模块未初始化：
@@ -250,7 +266,7 @@ $env:HTTPS_PROXY = 'http://proxy.example.com:8080'
 
 ### 安装包或目录里缺少 `tailnet-core.exe`
 
-检查 `core/build/tailnet-core.exe` 是否生成，以及是否复制到 `app/build/windows/x64/runner/Release/tailnet-core.exe`。脚本在复制后会校验文件存在；如果手工执行，必须在运行 `iscc` 之前完成复制。
+检查 `core/build/tailnet-core.exe` 与 `core/build/tailnet-core-launcher.exe` 是否生成，以及是否复制到 `app/build/windows/x64/runner/Release/`。脚本在复制后会校验文件存在；如果手工执行，必须在运行 `iscc` 之前完成复制。
 
 ### 安装/覆盖时提示文件被占用
 

@@ -5,33 +5,61 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/netip"
 	"net/url"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strconv"
 	"strings"
 	"sync"
 )
 
 const (
-	Version           = "0.1.0"
-	DefaultListenAddr = "127.0.0.1:7891"
+	Version              = "0.1.0"
+	DefaultListenAddr    = "127.0.0.1:7891"
+	MaxForwards          = 64
+	MaxProxyAuthBytes    = 255
+	MaxPasswordFileBytes = 4096
 )
 
+type Forward struct {
+	Listen string `json:"listen"`
+	Target string `json:"target"`
+}
+
+type ProxyAuth struct {
+	Username     string `json:"username"`
+	Password     string `json:"password"`
+	PasswordFile string `json:"passwordFile"`
+}
+
+func (a ProxyAuth) Enabled() bool {
+	return a.Username != "" || a.Password != "" || a.PasswordFile != ""
+}
+
+type ProxyAuthCredentials struct {
+	Enabled  bool
+	Username string
+	Password string
+}
+
 type Config struct {
-	InterfaceName          string `json:"interfaceName"`
-	ListenAddr             string `json:"listenAddr"`
-	Hostname               string `json:"hostname"`
-	AuthKey                string `json:"authKey"`
-	ControlURL             string `json:"controlUrl"`
-	StateDir               string `json:"stateDir"`
-	AcceptRoutes           bool   `json:"acceptRoutes"`
-	ExitNode               string `json:"exitNode"`
-	ExitNodeAllowLANAccess bool   `json:"exitNodeAllowLanAccess"`
-	Ephemeral              bool   `json:"ephemeral"`
-	AllowPublic            bool   `json:"allowPublic"`
+	InterfaceName          string    `json:"interfaceName"`
+	ListenAddr             string    `json:"listenAddr"`
+	Hostname               string    `json:"hostname"`
+	AuthKey                string    `json:"authKey"`
+	ControlURL             string    `json:"controlUrl"`
+	StateDir               string    `json:"stateDir"`
+	AcceptRoutes           bool      `json:"acceptRoutes"`
+	ExitNode               string    `json:"exitNode"`
+	ExitNodeAllowLANAccess bool      `json:"exitNodeAllowLanAccess"`
+	Ephemeral              bool      `json:"ephemeral"`
+	AllowPublic            bool      `json:"allowPublic"`
+	Forwards               []Forward `json:"forwards"`
+	ProxyAuth              ProxyAuth `json:"proxyAuth"`
 }
 
 type FieldError struct {
@@ -55,17 +83,19 @@ func (e *ValidationError) Error() string {
 }
 
 type Patch struct {
-	InterfaceName          *string `json:"interfaceName"`
-	ListenAddr             *string `json:"listenAddr"`
-	Hostname               *string `json:"hostname"`
-	AuthKey                *string `json:"authKey"`
-	ControlURL             *string `json:"controlUrl"`
-	StateDir               *string `json:"stateDir"`
-	AcceptRoutes           *bool   `json:"acceptRoutes"`
-	ExitNode               *string `json:"exitNode"`
-	ExitNodeAllowLANAccess *bool   `json:"exitNodeAllowLANAccess"`
-	Ephemeral              *bool   `json:"ephemeral"`
-	AllowPublic            *bool   `json:"allowPublic"`
+	InterfaceName          *string    `json:"interfaceName"`
+	ListenAddr             *string    `json:"listenAddr"`
+	Hostname               *string    `json:"hostname"`
+	AuthKey                *string    `json:"authKey"`
+	ControlURL             *string    `json:"controlUrl"`
+	StateDir               *string    `json:"stateDir"`
+	AcceptRoutes           *bool      `json:"acceptRoutes"`
+	ExitNode               *string    `json:"exitNode"`
+	ExitNodeAllowLANAccess *bool      `json:"exitNodeAllowLANAccess"`
+	Ephemeral              *bool      `json:"ephemeral"`
+	AllowPublic            *bool      `json:"allowPublic"`
+	Forwards               *[]Forward `json:"forwards"`
+	ProxyAuth              *ProxyAuth `json:"proxyAuth"`
 }
 
 type Store struct {
@@ -75,7 +105,7 @@ type Store struct {
 }
 
 func NewStore(path string, cfg Config) *Store {
-	return &Store{path: path, cfg: cfg}
+	return &Store{path: path, cfg: cloneConfig(cfg)}
 }
 
 func (s *Store) Path() string {
@@ -85,7 +115,7 @@ func (s *Store) Path() string {
 func (s *Store) Current() Config {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	return s.cfg
+	return cloneConfig(s.cfg)
 }
 
 func (s *Store) Save(cfg Config) error {
@@ -94,7 +124,7 @@ func (s *Store) Save(cfg Config) error {
 	if err := Save(s.path, cfg); err != nil {
 		return err
 	}
-	s.cfg = cfg
+	s.cfg = cloneConfig(cfg)
 	return nil
 }
 
@@ -111,6 +141,7 @@ func Default() Config {
 	return Config{
 		ListenAddr:             DefaultListenAddr,
 		ExitNodeAllowLANAccess: true,
+		Forwards:               []Forward{},
 	}
 }
 
@@ -126,10 +157,12 @@ func Load(path string) (Config, error) {
 	if err := json.Unmarshal(data, &cfg); err != nil {
 		return Config{}, fmt.Errorf("parse config %s: %w", path, err)
 	}
+	cfg = normalized(cfg)
 	return cfg, nil
 }
 
 func Save(path string, cfg Config) error {
+	cfg = normalized(cfg)
 	data, err := json.MarshalIndent(cfg, "", "  ")
 	if err != nil {
 		return fmt.Errorf("encode config: %w", err)
@@ -140,6 +173,7 @@ func Save(path string, cfg Config) error {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return fmt.Errorf("create config directory %s: %w", dir, err)
 	}
+	_ = os.Chmod(dir, 0o700)
 	tmp, err := os.CreateTemp(dir, ".config-*.tmp")
 	if err != nil {
 		return fmt.Errorf("create temporary config: %w", err)
@@ -149,10 +183,7 @@ func Save(path string, cfg Config) error {
 		_ = tmp.Close()
 		_ = os.Remove(tmpName)
 	}
-	if err := tmp.Chmod(0o600); err != nil {
-		cleanup()
-		return fmt.Errorf("set config permissions: %w", err)
-	}
+	_ = tmp.Chmod(0o600)
 	if _, err := tmp.Write(data); err != nil {
 		cleanup()
 		return fmt.Errorf("write temporary config: %w", err)
@@ -169,7 +200,20 @@ func Save(path string, cfg Config) error {
 		_ = os.Remove(tmpName)
 		return fmt.Errorf("replace config %s: %w", path, err)
 	}
+	_ = os.Chmod(path, 0o600)
 	return nil
+}
+
+func normalized(cfg Config) Config {
+	if cfg.Forwards == nil {
+		cfg.Forwards = []Forward{}
+	}
+	return cfg
+}
+
+func cloneConfig(cfg Config) Config {
+	cfg.Forwards = append([]Forward{}, cfg.Forwards...)
+	return cfg
 }
 
 func Validate(cfg Config) error {
@@ -189,10 +233,149 @@ func Validate(cfg Config) error {
 	if err := ValidateExitNode(cfg.ExitNode); err != nil {
 		errs = append(errs, FieldError{Field: "exitNode", Message: err.Error()})
 	}
+	errs = append(errs, validateForwards(cfg)...)
+	errs = append(errs, validateProxyAuth(cfg.ProxyAuth)...)
 	if len(errs) == 0 {
 		return nil
 	}
 	return &ValidationError{Errors: errs}
+}
+
+func validateForwards(cfg Config) []FieldError {
+	var errs []FieldError
+	if len(cfg.Forwards) > MaxForwards {
+		errs = append(errs, FieldError{
+			Field:   "forwards",
+			Message: fmt.Sprintf("at most %d rules are allowed", MaxForwards),
+		})
+	}
+	listenNorm, listenErr := normalizeLoopbackAddr(cfg.ListenAddr)
+	seen := make(map[string]int, len(cfg.Forwards))
+	for i, rule := range cfg.Forwards {
+		listenField := fmt.Sprintf("forwards[%d].listen", i)
+		norm, err := normalizeLoopbackAddr(rule.Listen)
+		if err != nil {
+			errs = append(errs, FieldError{Field: listenField, Message: err.Error()})
+		} else {
+			if listenErr == nil && norm == listenNorm {
+				errs = append(errs, FieldError{
+					Field:   listenField,
+					Message: "listen address conflicts with listenAddr",
+				})
+			}
+			if previous, exists := seen[norm]; exists {
+				errs = append(errs, FieldError{
+					Field:   listenField,
+					Message: fmt.Sprintf("duplicates forwards[%d].listen", previous),
+				})
+			} else {
+				seen[norm] = i
+			}
+		}
+		if err := ValidateForwardTarget(rule.Target); err != nil {
+			errs = append(errs, FieldError{
+				Field:   fmt.Sprintf("forwards[%d].target", i),
+				Message: err.Error(),
+			})
+		}
+	}
+	return errs
+}
+
+func validateProxyAuth(auth ProxyAuth) []FieldError {
+	if !auth.Enabled() {
+		return nil
+	}
+	var errs []FieldError
+	if strings.TrimSpace(auth.Username) == "" {
+		errs = append(errs, FieldError{
+			Field:   "proxyAuth.username",
+			Message: "must not be empty when proxy authentication is enabled",
+		})
+	}
+	if len(auth.Username) > MaxProxyAuthBytes {
+		errs = append(errs, FieldError{
+			Field:   "proxyAuth.username",
+			Message: fmt.Sprintf("must be at most %d bytes", MaxProxyAuthBytes),
+		})
+	}
+	if len(auth.Password) > MaxProxyAuthBytes {
+		errs = append(errs, FieldError{
+			Field:   "proxyAuth.password",
+			Message: fmt.Sprintf("must be at most %d bytes", MaxProxyAuthBytes),
+		})
+	}
+	if strings.ContainsAny(auth.PasswordFile, "\r\n") || strings.ContainsRune(auth.PasswordFile, 0) {
+		errs = append(errs, FieldError{
+			Field:   "proxyAuth.passwordFile",
+			Message: "must not contain CR, LF, or NUL bytes",
+		})
+	}
+	if (auth.Password != "") == (auth.PasswordFile != "") {
+		errs = append(errs, FieldError{
+			Field:   "proxyAuth",
+			Message: "exactly one of password or passwordFile must be set",
+		})
+	}
+	return errs
+}
+
+func ResolveProxyAuth(auth ProxyAuth, configDir string) (ProxyAuthCredentials, error) {
+	if errs := validateProxyAuth(auth); len(errs) > 0 {
+		return ProxyAuthCredentials{}, &ValidationError{Errors: errs}
+	}
+	if !auth.Enabled() {
+		return ProxyAuthCredentials{}, nil
+	}
+	password := auth.Password
+	if auth.PasswordFile != "" {
+		path := auth.PasswordFile
+		if !filepath.IsAbs(path) {
+			if configDir == "" {
+				configDir = "."
+			}
+			path = filepath.Join(configDir, path)
+		}
+		file, err := os.Open(path)
+		if err != nil {
+			return ProxyAuthCredentials{}, fmt.Errorf("proxyAuth.passwordFile: read %s: %w", path, err)
+		}
+		data, readErr := io.ReadAll(io.LimitReader(file, MaxPasswordFileBytes+1))
+		closeErr := file.Close()
+		if readErr != nil {
+			return ProxyAuthCredentials{}, fmt.Errorf("proxyAuth.passwordFile: read %s: %w", path, readErr)
+		}
+		if closeErr != nil {
+			return ProxyAuthCredentials{}, fmt.Errorf("proxyAuth.passwordFile: close %s: %w", path, closeErr)
+		}
+		if len(data) > MaxPasswordFileBytes {
+			return ProxyAuthCredentials{}, fmt.Errorf("proxyAuth.passwordFile: exceeds %d bytes", MaxPasswordFileBytes)
+		}
+		password = string(data)
+		if strings.HasSuffix(password, "\r\n") {
+			password = password[:len(password)-2]
+		} else if strings.HasSuffix(password, "\n") {
+			password = password[:len(password)-1]
+		}
+		if password == "" {
+			return ProxyAuthCredentials{}, errors.New("proxyAuth.passwordFile: password is empty")
+		}
+	}
+	if password == "" {
+		return ProxyAuthCredentials{}, errors.New("proxyAuth.password: must not be empty")
+	}
+	if len(password) > MaxProxyAuthBytes {
+		return ProxyAuthCredentials{}, fmt.Errorf("proxyAuth.password: must be at most %d bytes", MaxProxyAuthBytes)
+	}
+	return ProxyAuthCredentials{
+		Enabled:  true,
+		Username: auth.Username,
+		Password: password,
+	}, nil
+}
+
+func ProxyProtocols() []string {
+	return []string{"http", "socks5"}
 }
 
 func ValidateListenAddr(addr string) error {
@@ -208,7 +391,8 @@ func validateLoopbackAddr(addr string, allowZeroPort bool) error {
 	if err != nil {
 		return errors.New("must be a loopback address with an explicit port")
 	}
-	if host != "127.0.0.1" && host != "::1" && !strings.EqualFold(host, "localhost") {
+	lowerHost := strings.ToLower(host)
+	if lowerHost != "127.0.0.1" && lowerHost != "::1" && lowerHost != "localhost" {
 		return errors.New("host must be 127.0.0.1, localhost, or ::1")
 	}
 	if portText == "" {
@@ -221,6 +405,56 @@ func validateLoopbackAddr(addr string, allowZeroPort bool) error {
 	}
 	port, err := strconv.Atoi(portText)
 	if err != nil || port > 65535 || (!allowZeroPort && port < 1) {
+		return errors.New("port must be between 1 and 65535")
+	}
+	return nil
+}
+
+func normalizeLoopbackAddr(addr string) (string, error) {
+	if err := validateLoopbackAddr(addr, false); err != nil {
+		return "", err
+	}
+	host, portText, err := net.SplitHostPort(addr)
+	if err != nil {
+		return "", err
+	}
+	host = strings.ToLower(host)
+	if host == "localhost" {
+		host = "127.0.0.1"
+	}
+	port, err := strconv.Atoi(portText)
+	if err != nil {
+		return "", errors.New("port must be numeric")
+	}
+	return net.JoinHostPort(host, strconv.Itoa(port)), nil
+}
+
+func ValidateForwardTarget(value string) error {
+	if value == "" || strings.TrimSpace(value) != value || containsSpaceOrControl(value) ||
+		strings.ContainsAny(value, "/?#@\\") {
+		return errors.New("must be a valid host:port with an explicit port and no scheme, path, userinfo, or whitespace")
+	}
+	host, portText, err := net.SplitHostPort(value)
+	if err != nil || host == "" {
+		return errors.New("must be a valid host:port with an explicit port")
+	}
+	if addr, err := netip.ParseAddr(host); err == nil {
+		if addr.Zone() != "" {
+			return errors.New("target IP must not include a zone")
+		}
+	} else if !isHostname(host) {
+		return errors.New("target host is invalid")
+	}
+	if portText == "" {
+		return errors.New("port is required")
+	}
+	for _, r := range portText {
+		if r < '0' || r > '9' {
+			return errors.New("port must be numeric")
+		}
+	}
+	port, err := strconv.Atoi(portText)
+	if err != nil || port < 1 || port > 65535 {
 		return errors.New("port must be between 1 and 65535")
 	}
 	return nil
@@ -384,11 +618,38 @@ func (p *Patch) UnmarshalJSON(data []byte) error {
 				return fmt.Errorf("field %q: %w", key, err)
 			}
 			next.AllowPublic = &v
+		case "forwards":
+			var v []Forward
+			if err := decodeStrictJSON(value, &v); err != nil {
+				return fmt.Errorf("field %q: %w", key, err)
+			}
+			if v == nil {
+				v = []Forward{}
+			}
+			next.Forwards = &v
+		case "proxyAuth":
+			var v ProxyAuth
+			if err := decodeStrictJSON(value, &v); err != nil {
+				return fmt.Errorf("field %q: %w", key, err)
+			}
+			next.ProxyAuth = &v
 		default:
 			return fmt.Errorf("unknown config field %q", key)
 		}
 	}
 	*p = next
+	return nil
+}
+
+func decodeStrictJSON(data []byte, destination any) error {
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(destination); err != nil {
+		return err
+	}
+	if err := decoder.Decode(&struct{}{}); !errors.Is(err, io.EOF) {
+		return errors.New("must contain a single JSON value")
+	}
 	return nil
 }
 
@@ -427,6 +688,13 @@ func ApplyPatch(base Config, patch Patch) Config {
 	if patch.AllowPublic != nil {
 		next.AllowPublic = *patch.AllowPublic
 	}
+	if patch.Forwards != nil {
+		next.Forwards = append([]Forward{}, (*patch.Forwards)...)
+	}
+	if patch.ProxyAuth != nil {
+		next.ProxyAuth = *patch.ProxyAuth
+	}
+	next.Forwards = append([]Forward{}, next.Forwards...)
 	return next
 }
 
@@ -436,6 +704,14 @@ func AllowPublicChanged(before, after Config) bool {
 
 func ListenChanged(before, after Config) bool {
 	return before.ListenAddr != after.ListenAddr
+}
+
+func ForwardsChanged(before, after Config) bool {
+	return !reflect.DeepEqual(before.Forwards, after.Forwards)
+}
+
+func ProxyAuthChanged(before, after Config) bool {
+	return before.ProxyAuth != after.ProxyAuth
 }
 
 func RuntimeChanged(before, after Config) bool {

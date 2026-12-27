@@ -10,6 +10,7 @@ import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
 
 const kCoreExecutableName = 'tailnet-core.exe';
+const kCoreLauncherName = 'tailnet-core-launcher.exe';
 const kReadyPrefix = 'TAILNET_READY ';
 const kDefaultReadyTimeout = Duration(seconds: 20);
 const kDefaultShutdownTimeout = Duration(seconds: 3);
@@ -55,6 +56,19 @@ CoreExecutableResolution resolveCoreExecutable({
   return CoreExecutableResolution.missing(
     '找不到 tailnet-core.exe：$sibling 不存在（可设置 TAILNET_CORE_PATH 指定路径）。',
   );
+}
+
+String? resolveCoreLauncher({
+  required String coreExecutable,
+  bool Function(String path)? exists,
+}) {
+  final core = coreExecutable.trim();
+  if (core.isEmpty) {
+    return null;
+  }
+  final fileExists = exists ?? (String path) => File(path).existsSync();
+  final launcher = p.normalize(p.join(p.dirname(core), kCoreLauncherName));
+  return fileExists(launcher) ? launcher : null;
 }
 
 String generateControlToken({Random? random}) {
@@ -313,7 +327,8 @@ class Sidecar {
           logPath: _stderrLogPath,
         );
       }
-      return explicit;
+      return resolveCoreLauncher(coreExecutable: explicit, exists: exists) ??
+          explicit;
     }
     final resolution = resolveCoreExecutable(
       environment: _environment,
@@ -327,7 +342,7 @@ class Sidecar {
         logPath: _stderrLogPath,
       );
     }
-    return path;
+    return resolveCoreLauncher(coreExecutable: path, exists: _exists) ?? path;
   }
 
   Future<SidecarReady> start() async {

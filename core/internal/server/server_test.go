@@ -12,6 +12,7 @@ import (
 	"net/netip"
 	"net/url"
 	"os"
+	"reflect"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -348,7 +349,7 @@ func TestAppUnconfiguredStartsControlAndShutsDown(t *testing.T) {
 	if status.Interface.Name != "" || status.Interface.Available {
 		t.Fatalf("Interface = %+v", status.Interface)
 	}
-	if status.Config != config.Default() || status.DataDir != fixture.dataDir ||
+	if !reflect.DeepEqual(status.Config, config.Default()) || status.DataDir != fixture.dataDir ||
 		status.ConfigPath != fixture.configPath || status.Version != config.Version {
 		t.Fatalf("metadata = %+v", status)
 	}

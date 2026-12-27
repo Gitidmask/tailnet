@@ -71,8 +71,23 @@ func (b proxyBridge) Status(address string) runtime.ProxyStatus {
 	return runtime.ProxyStatus{
 		Listening: status.Listening,
 		Address:   status.Address,
+		Protocols: status.Protocols,
 		Error:     status.Error,
 	}
+}
+
+func (b proxyBridge) ForwardsStatus() []runtime.ForwardStatus {
+	statuses := b.server.ForwardsStatus()
+	result := make([]runtime.ForwardStatus, 0, len(statuses))
+	for _, status := range statuses {
+		result = append(result, runtime.ForwardStatus{
+			Listen:    status.Listen,
+			Target:    status.Target,
+			Listening: status.Listening,
+			Error:     status.Error,
+		})
+	}
+	return result
 }
 
 type runtimeDialer struct {
@@ -135,6 +150,7 @@ func New(opts Options) (*App, error) {
 
 	dialer := &runtimeDialer{}
 	proxyServer := proxy.New(dialer, cfg.AllowPublic, opts.Logger)
+	proxyServer.Configure(cfg, filepath.Dir(configPath))
 	manager := runtime.NewManager(runtime.Options{
 		Store:             store,
 		DataDir:           dataDir,
@@ -215,6 +231,12 @@ func (a *App) Status(ctx context.Context) (*runtime.Status, error) {
 		}
 		status.Online = false
 		status.Proxy.Listening = false
+		for i := range status.Forwards {
+			status.Forwards[i].Listening = false
+		}
+		if len(status.Proxy.Protocols) == 0 {
+			status.Proxy.Protocols = config.ProxyProtocols()
+		}
 		status.Error = joinMessages(configErr, status.Error)
 	}
 	return status, nil
@@ -255,11 +277,15 @@ func (a *App) UpdateSettings(ctx context.Context, patch config.Patch) (*runtime.
 	runtimeChanged := config.RuntimeChanged(previous, next)
 	listenChanged := config.ListenChanged(previous, next)
 	allowPublicChanged := config.AllowPublicChanged(previous, next)
+	forwardsChanged := config.ForwardsChanged(previous, next) || patch.Forwards != nil
+	proxyAuthChanged := config.ProxyAuthChanged(previous, next) || patch.ProxyAuth != nil
 	if allowPublicChanged {
 		a.proxy.SetAllowPublic(next.AllowPublic)
 	}
+	configDir := filepath.Dir(a.configPath)
 
 	if !started {
+		a.proxy.Configure(next, configDir)
 		a.mu.Lock()
 		a.runtimeOn = true
 		a.mu.Unlock()
@@ -267,12 +293,29 @@ func (a *App) UpdateSettings(ctx context.Context, patch config.Patch) (*runtime.
 			a.logf("server: start runtime: %v", err)
 		}
 	} else if runtimeChanged || wasBlocked {
+		a.proxy.Configure(next, configDir)
 		if err := a.runtime.Restart(ctx); err != nil {
 			a.logf("server: restart runtime: %v", err)
 		}
-	} else if listenChanged {
-		if err := a.proxy.Rebind(next.ListenAddr); err != nil {
-			a.logf("server: rebind proxy: %v", err)
+	} else {
+		if proxyAuthChanged {
+			if err := a.proxy.SetProxyAuth(next.ProxyAuth); err != nil {
+				a.logf("server: apply proxy authentication: %v", err)
+			}
+		}
+		if forwardsChanged && !listenChanged {
+			a.proxy.SetForwards(next.Forwards)
+		}
+		if listenChanged {
+			if forwardsChanged {
+				a.proxy.SetForwards(nil)
+			}
+			if err := a.proxy.Rebind(next.ListenAddr); err != nil {
+				a.logf("server: rebind proxy: %v", err)
+			}
+			if forwardsChanged {
+				a.proxy.SetForwards(next.Forwards)
+			}
 		}
 	}
 	return a.Status(ctx)

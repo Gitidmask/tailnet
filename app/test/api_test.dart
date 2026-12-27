@@ -4,6 +4,7 @@ import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:tailnet/src/core/api.dart';
+import 'package:tailnet/src/models/models.dart';
 
 void main() {
   const token = 'test-control-token';
@@ -142,6 +143,47 @@ void main() {
       api.close();
     });
 
+    test('fetchHealth sends bearer token and parses health summary', () async {
+      handler = (request, body) async => {
+        'ok': true,
+        'version': '0.1.0',
+        'state': 'running',
+        'online': true,
+        'interfaceAvailable': true,
+        'proxyListening': true,
+        'protocols': ['http', 'socks5'],
+        'forwardsListening': 1,
+        'forwardsTotal': 2,
+        'error': '',
+        'memory': {
+          'allocBytes': 1024,
+          'heapAllocBytes': 2048,
+          'sysBytes': 4096,
+          'numGC': 5,
+          'limitBytes': 536870912,
+        },
+      };
+      final api = HttpTailnetApi(
+        controlAddress: controlAddress(),
+        token: token,
+      );
+
+      final health = await api.fetchHealth();
+
+      expect(health.ok, isTrue);
+      expect(health.version, '0.1.0');
+      expect(health.state, CoreState.running);
+      expect(health.online, isTrue);
+      expect(health.protocols, ['http', 'socks5']);
+      expect(health.forwardsListening, 1);
+      expect(health.forwardsTotal, 2);
+      expect(health.memory.heapAllocBytes, 2048);
+      expect(requests.single.method, 'GET');
+      expect(requests.single.path, '/api/health');
+      expect(requests.single.authorization, 'Bearer $token');
+      api.close();
+    });
+
     test('fetchInterfaces parses interfaces list', () async {
       handler = (request, body) async => {
         'interfaces': [
@@ -151,6 +193,7 @@ void main() {
             'addresses': ['192.168.1.20/24'],
             'up': true,
             'loopback': false,
+            'default': true,
           },
           {'name': 'Loopback', 'index': 1, 'up': true, 'loopback': true},
         ],
@@ -165,6 +208,7 @@ void main() {
       expect(interfaces, hasLength(2));
       expect(interfaces.first.name, 'WLAN');
       expect(interfaces.first.index, 12);
+      expect(interfaces.first.isDefault, isTrue);
       expect(interfaces.first.up, isTrue);
       expect(interfaces.last.loopback, isTrue);
       expect(requests.single.path, '/api/interfaces');

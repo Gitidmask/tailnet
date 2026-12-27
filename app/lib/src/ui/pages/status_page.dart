@@ -1,9 +1,12 @@
+import 'dart:async';
+
 import 'package:flutter/widgets.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:prism_ui/icons/icons.dart';
 import 'package:prism_ui/prism_ui.dart';
 import 'package:tailnet/src/models/models.dart';
 import 'package:tailnet/src/state/app_state.dart';
+import 'package:tailnet/src/state/preferences_controller.dart';
 import 'package:tailnet/src/state/providers.dart';
 import 'package:tailnet/src/state/tailnet_controller.dart';
 import 'package:tailnet/src/ui/glyphs.dart';
@@ -18,7 +21,29 @@ class StatusPage extends ConsumerStatefulWidget {
 
 class _StatusPageState extends ConsumerState<StatusPage> {
   bool _busy = false;
+  bool _autoOpenBusy = false;
   String? _actionError;
+
+  Future<void> _setAutoOpenAuthUrl(bool value) async {
+    if (_autoOpenBusy) {
+      return;
+    }
+    setState(() {
+      _autoOpenBusy = true;
+      _actionError = null;
+    });
+    try {
+      await ref.read(preferencesProvider.notifier).setAutoOpenAuthUrl(value);
+    } catch (error) {
+      if (mounted) {
+        setState(() => _actionError = '保存自动打开设置失败：${errorTextOf(error)}');
+      }
+    } finally {
+      if (mounted) {
+        setState(() => _autoOpenBusy = false);
+      }
+    }
+  }
 
   Future<void> _run(Future<void> Function() action) async {
     if (_busy) {
@@ -76,7 +101,9 @@ class _StatusPageState extends ConsumerState<StatusPage> {
   Future<void> _openUrl(String url) async {
     final uri = Uri.tryParse(url.trim());
     if (uri == null) {
-      setState(() => _actionError = '登录地址无效：$url');
+      if (mounted) {
+        setState(() => _actionError = '登录地址无效：$url');
+      }
       return;
     }
     try {
@@ -94,12 +121,21 @@ class _StatusPageState extends ConsumerState<StatusPage> {
   @override
   Widget build(BuildContext context) {
     final state = ref.watch(tailnetControllerProvider);
+    final preferences = ref.watch(preferencesProvider);
     final status = state.status;
     final config = status?.config ?? state.settings?.config;
     final scheme = context.colorScheme;
     final authUrl = status?.authUrl.trim() ?? '';
+    final coreState = status?.state ?? CoreState.unknown;
     final routes = status?.routes ?? const <String>[];
     final health = status?.health ?? const <String>[];
+    final coreHealth = state.health;
+    final healthError = state.healthError?.trim() ?? '';
+    final healthSummary = buildHealthSummary(
+      status: status,
+      health: coreHealth,
+    );
+    final exitNode = status?.effectiveExitNode ?? '';
     final interfaceName = config?.interfaceName.trim() ?? '';
     final addresses = status?.addresses ?? const <String>[];
     final magicDnsSuffix = status?.magicDnsSuffix.trim() ?? '';
@@ -112,6 +148,7 @@ class _StatusPageState extends ConsumerState<StatusPage> {
         : (config?.listenAddr.trim() ?? '');
     final proxyListening = status?.proxy.listening ?? false;
     final interfaceAvailable = status?.interface.available ?? false;
+    final protocols = status?.proxy.protocols ?? const <String>[];
 
     return SingleChildScrollView(
       key: const Key('status-page'),
@@ -173,18 +210,48 @@ class _StatusPageState extends ConsumerState<StatusPage> {
                   .select(AppSection.settings),
             ),
           ),
-          if (authUrl.isNotEmpty)
+          if (coreState == CoreState.needsApproval)
+            Padding(
+              padding: const EdgeInsets.fromLTRB(16, 12, 16, 0),
+              child: NoticeBanner(
+                key: const Key('status-approval-guidance'),
+                level: NoticeLevel.warning,
+                title: '需要管理员批准',
+                message: '请在 Tailscale 管理控制台批准此设备，批准后会自动连接，无需重复登录。',
+              ),
+            ),
+          if (authUrl.isNotEmpty &&
+              coreState != CoreState.running &&
+              coreState != CoreState.failed &&
+              coreState != CoreState.stopped)
             generateSection(
               title: '登录',
               items: [
                 DecorationListItem(
                   leading: GlyphIcon(AppGlyphs.link, color: scheme.primary),
                   title: const Text('登录地址'),
-                  subtitle: Text(
-                    authUrl,
-                    key: const Key('status-auth-url'),
-                    maxLines: 2,
-                    overflow: TextOverflow.ellipsis,
+                  subtitle: Semantics(
+                    link: true,
+                    label: '打开登录地址',
+                    child: MouseRegion(
+                      cursor: SystemMouseCursors.click,
+                      child: GestureDetector(
+                        behavior: HitTestBehavior.opaque,
+                        onTap: () => _openUrl(authUrl),
+                        child: Text(
+                          authUrl,
+                          key: const Key('status-auth-url'),
+                          maxLines: 2,
+                          overflow: TextOverflow.ellipsis,
+                          style: AppTextStyle.footnote
+                              .of(context)
+                              .copyWith(
+                                color: scheme.primary,
+                                decoration: TextDecoration.underline,
+                              ),
+                        ),
+                      ),
+                    ),
                   ),
                   trailing: Row(
                     mainAxisSize: MainAxisSize.min,
@@ -205,6 +272,27 @@ class _StatusPageState extends ConsumerState<StatusPage> {
                       ),
                     ],
                   ),
+                ),
+                DecorationListItem(
+                  leading: GlyphIcon(
+                    AppGlyphs.openExternal,
+                    color: scheme.onSurfaceVariant,
+                  ),
+                  title: const Text('新登录链接自动打开'),
+                  subtitle: const Text('同一登录地址只自动打开一次，可随时关闭'),
+                  trailing: _autoOpenBusy
+                      ? Padding(
+                          padding: const EdgeInsets.symmetric(horizontal: 12),
+                          child: ActivityIndicator(
+                            size: 16,
+                            color: scheme.primary,
+                          ),
+                        )
+                      : Switch(
+                          key: const Key('status-auto-open-auth'),
+                          value: preferences.autoOpenAuthUrl,
+                          onChanged: _setAutoOpenAuthUrl,
+                        ),
                 ),
               ],
             ),
@@ -268,6 +356,19 @@ class _StatusPageState extends ConsumerState<StatusPage> {
                   AppGlyphs.shuffle,
                   color: scheme.onSurfaceVariant,
                 ),
+                title: const Text('出口节点'),
+                subtitle: Text(
+                  exitNode.isEmpty ? '未使用' : exitNode,
+                  key: const Key('status-exit-node'),
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                ),
+              ),
+              DecorationListItem(
+                leading: GlyphIcon(
+                  AppGlyphs.shuffle,
+                  color: scheme.onSurfaceVariant,
+                ),
                 title: const Text('监听代理地址'),
                 subtitle: Text(
                   proxyAddress.isEmpty ? '—' : proxyAddress,
@@ -302,6 +403,17 @@ class _StatusPageState extends ConsumerState<StatusPage> {
                 subtitle: Text(
                   controlUrl.isEmpty ? 'Tailscale 默认控制面' : controlUrl,
                   key: const Key('status-control-url'),
+                ),
+              ),
+              DecorationListItem(
+                leading: GlyphIcon(
+                  AppGlyphs.shuffle,
+                  color: scheme.onSurfaceVariant,
+                ),
+                title: const Text('代理协议'),
+                subtitle: Text(
+                  protocols.isEmpty ? '—' : protocols.join(' / '),
+                  key: const Key('status-proxy-protocols'),
                 ),
               ),
               DecorationListItem(
@@ -359,30 +471,55 @@ class _StatusPageState extends ConsumerState<StatusPage> {
             footer: status == null
                 ? null
                 : 'tailnet-core ${status.version.isEmpty ? '' : 'v${status.version}'}',
-            items: health.isEmpty
-                ? [
-                    DecorationListItem(
-                      leading: GlyphIcon(
-                        AppGlyphs.verified,
-                        color: scheme.success,
-                      ),
-                      title: const Text('无异常', key: Key('status-health-ok')),
-                      subtitle: const Text('Tailscale 未报告健康问题'),
+            items: [
+              DecorationListItem(
+                leading: GlyphIcon(
+                  (coreHealth?.hasError ?? false)
+                      ? AppGlyphs.warning
+                      : AppGlyphs.verified,
+                  color: (coreHealth?.hasError ?? false)
+                      ? scheme.warning
+                      : scheme.primary,
+                ),
+                title: const Text('健康摘要'),
+                subtitle: Text(
+                  healthSummary,
+                  key: const Key('status-health-summary'),
+                  maxLines: 3,
+                  overflow: TextOverflow.ellipsis,
+                ),
+                trailing: CopyButton(
+                  text: healthSummary,
+                  tooltip: '复制健康摘要',
+                  message: '已复制健康摘要',
+                ),
+              ),
+              if (healthError.isNotEmpty)
+                DecorationListItem(
+                  leading: GlyphIcon(AppGlyphs.warning, color: scheme.warning),
+                  title: const Text('健康接口不可用', key: Key('status-health-error')),
+                  subtitle: Text(
+                    healthError,
+                    maxLines: 2,
+                    overflow: TextOverflow.ellipsis,
+                  ),
+                ),
+              if (health.isEmpty)
+                const DecorationListItem(
+                  leading: GlyphIcon(AppGlyphs.verified),
+                  title: Text('无异常', key: Key('status-health-ok')),
+                  subtitle: Text('Tailscale 未报告健康问题'),
+                )
+              else
+                for (final (index, item) in health.indexed)
+                  DecorationListItem(
+                    leading: GlyphIcon(
+                      AppGlyphs.warning,
+                      color: scheme.warning,
                     ),
-                  ]
-                : [
-                    for (final (index, item) in health.indexed)
-                      DecorationListItem(
-                        leading: GlyphIcon(
-                          AppGlyphs.warning,
-                          color: scheme.warning,
-                        ),
-                        title: Text(
-                          item,
-                          key: Key('status-health-item-$index'),
-                        ),
-                      ),
-                  ],
+                    title: Text(item, key: Key('status-health-item-$index')),
+                  ),
+            ],
           ),
         ],
       ),

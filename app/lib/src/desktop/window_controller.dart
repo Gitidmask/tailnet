@@ -1,7 +1,10 @@
 import 'dart:async';
-import 'dart:ui' show Color, Size;
+import 'dart:ui' show Color, Offset, Rect, Size;
 
 import 'package:flutter/foundation.dart';
+import 'package:screen_retriever/screen_retriever.dart';
+import 'package:tailnet/src/desktop/window_geometry.dart';
+import 'package:tailnet/src/models/preferences.dart';
 import 'package:window_manager/window_manager.dart' as wm;
 
 abstract class WindowController {
@@ -27,43 +30,162 @@ abstract class WindowController {
 }
 
 class AppWindowController with wm.WindowListener implements WindowController {
-  AppWindowController._();
+  AppWindowController._(
+    this._onGeometryChanged,
+    this._closeToTray,
+    this._onClose,
+  );
 
   final ValueNotifier<bool> _maximized = ValueNotifier<bool>(false);
   final ValueNotifier<bool> _visible = ValueNotifier<bool>(false);
+  final Future<void> Function(WindowGeometry)? _onGeometryChanged;
+  final bool _closeToTray;
+  final Future<void> Function()? _onClose;
+  Timer? _geometryTimer;
+  bool _savingGeometry = false;
   bool _destroyed = false;
   bool _disposed = false;
 
-  static Future<AppWindowController> initialize() async {
+  static Future<Rect?> _primaryWorkArea() async {
+    try {
+      final display = await screenRetriever.getPrimaryDisplay();
+      return _workAreaOf(display);
+    } catch (_) {
+      return null;
+    }
+  }
+
+  static Future<List<Rect>> _allWorkAreas() async {
+    try {
+      final displays = await screenRetriever.getAllDisplays();
+      return [for (final display in displays) _workAreaOf(display)];
+    } catch (_) {
+      return const [];
+    }
+  }
+
+  static Rect _workAreaOf(Display display) {
+    final position = display.visiblePosition ?? Offset.zero;
+    final size = display.visibleSize ?? display.size;
+    return Rect.fromLTWH(position.dx, position.dy, size.width, size.height);
+  }
+
+  static Future<WindowGeometry?> _resolveGeometry(WindowGeometry? saved) async {
+    if (saved == null || !saved.isValid) {
+      return null;
+    }
+    final areas = await _allWorkAreas();
+    final primary = await _primaryWorkArea();
+    if (primary != null) {
+      return clampGeometryToWorkAreas(saved, areas, primaryWorkArea: primary);
+    }
+    if (areas.isNotEmpty) {
+      return clampGeometryToWorkAreas(
+        saved,
+        areas,
+        primaryWorkArea: areas.first,
+      );
+    }
+    return saved;
+  }
+
+  static Future<AppWindowController> initialize({
+    WindowGeometry? savedGeometry,
+    bool startMinimized = false,
+    Future<void> Function(WindowGeometry)? onGeometryChanged,
+    bool closeToTray = true,
+    Future<void> Function()? onClose,
+  }) async {
     await wm.windowManager.ensureInitialized();
-    final controller = AppWindowController._();
+    final controller = AppWindowController._(
+      onGeometryChanged,
+      closeToTray,
+      onClose,
+    );
     wm.windowManager.addListener(controller);
-    await wm.windowManager.setPreventClose(true);
+    await wm.windowManager.setPreventClose(closeToTray || onClose != null);
+    final resolved = await _resolveGeometry(savedGeometry);
     await wm.windowManager.waitUntilReadyToShow(
-      const wm.WindowOptions(
-        size: Size(1040, 720),
-        minimumSize: Size(920, 640),
-        center: true,
+      wm.WindowOptions(
+        size: resolved == null
+            ? kDefaultWindowSize
+            : Size(resolved.width, resolved.height),
+        minimumSize: kMinimumWindowSize,
+        center: resolved == null,
+        skipTaskbar: startMinimized ? true : null,
         title: 'tailnet',
         titleBarStyle: wm.TitleBarStyle.hidden,
         windowButtonVisibility: false,
-        backgroundColor: Color(0x00000000),
+        backgroundColor: const Color(0x00000000),
       ),
       () {
-        unawaited(controller._showInternal());
+        unawaited(controller._onReady(resolved, startMinimized));
       },
     );
     controller._maximized.value = await wm.windowManager.isMaximized();
     return controller;
   }
 
+  Future<void> _onReady(WindowGeometry? geometry, bool startMinimized) async {
+    if (_destroyed) {
+      return;
+    }
+    try {
+      if (geometry != null) {
+        await wm.windowManager.setBounds(geometry.rect);
+      }
+      if (startMinimized) {
+        _visible.value = false;
+        await wm.windowManager.setSkipTaskbar(true);
+        return;
+      }
+      await _showInternal();
+    } catch (_) {}
+  }
+
   Future<void> _showInternal() async {
     if (_destroyed) {
       return;
     }
+    await wm.windowManager.setSkipTaskbar(false);
     await wm.windowManager.show();
     await wm.windowManager.focus();
     _visible.value = true;
+  }
+
+  void _scheduleGeometrySave() {
+    if (_destroyed || _onGeometryChanged == null) {
+      return;
+    }
+    _geometryTimer?.cancel();
+    _geometryTimer = Timer(const Duration(milliseconds: 350), () {
+      unawaited(_saveGeometry());
+    });
+  }
+
+  Future<void> _saveGeometry() async {
+    final callback = _onGeometryChanged;
+    if (_destroyed || callback == null || _savingGeometry) {
+      return;
+    }
+    _savingGeometry = true;
+    try {
+      if (await wm.windowManager.isMaximized() ||
+          await wm.windowManager.isMinimized()) {
+        return;
+      }
+      final bounds = await wm.windowManager.getBounds();
+      if (!bounds.width.isFinite ||
+          !bounds.height.isFinite ||
+          bounds.width <= 0 ||
+          bounds.height <= 0) {
+        return;
+      }
+      await callback(WindowGeometry.fromRect(bounds));
+    } catch (_) {
+    } finally {
+      _savingGeometry = false;
+    }
   }
 
   @override
@@ -107,10 +229,14 @@ class AppWindowController with wm.WindowListener implements WindowController {
     if (_destroyed) {
       return;
     }
+    _geometryTimer?.cancel();
+    await _saveGeometry();
     _destroyed = true;
     wm.windowManager.removeListener(this);
-    await wm.windowManager.setPreventClose(false);
-    await wm.windowManager.destroy();
+    try {
+      await wm.windowManager.setPreventClose(false);
+      await wm.windowManager.destroy();
+    } catch (_) {}
   }
 
   @override
@@ -119,6 +245,7 @@ class AppWindowController with wm.WindowListener implements WindowController {
       return;
     }
     _disposed = true;
+    _geometryTimer?.cancel();
     wm.windowManager.removeListener(this);
     _maximized.dispose();
     _visible.dispose();
@@ -126,7 +253,14 @@ class AppWindowController with wm.WindowListener implements WindowController {
 
   @override
   void onWindowClose() {
-    unawaited(hideToTray());
+    if (_closeToTray) {
+      unawaited(hideToTray());
+      return;
+    }
+    final onClose = _onClose;
+    if (onClose != null) {
+      unawaited(onClose());
+    }
   }
 
   @override
@@ -142,5 +276,15 @@ class AppWindowController with wm.WindowListener implements WindowController {
   @override
   void onWindowRestore() {
     _visible.value = true;
+  }
+
+  @override
+  void onWindowMoved() {
+    _scheduleGeometrySave();
+  }
+
+  @override
+  void onWindowResized() {
+    _scheduleGeometrySave();
   }
 }

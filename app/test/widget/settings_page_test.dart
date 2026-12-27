@@ -4,6 +4,7 @@ import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:prism_ui/prism_ui.dart' show Switch, TextField;
 import 'package:tailnet/src/core/api.dart';
+import 'package:tailnet/src/desktop/startup_registry.dart';
 import 'package:tailnet/src/models/models.dart';
 
 import '../support/fake_tailnet_api.dart';
@@ -12,12 +13,19 @@ import '../support/test_app.dart';
 Future<TestHarness> _openSettings(
   WidgetTester tester, {
   FakeTailnetApi? api,
-  Size size = const Size(1280, 2100),
+  Size size = const Size(1280, 3600),
 }) async {
   final harness = await pumpTailnetApp(tester, api: api, size: size);
   await tester.tap(find.byKey(const Key('nav-settings')));
   await tester.pumpAndSettle();
   return harness;
+}
+
+Future<void> _tapVisible(WidgetTester tester, Finder finder) async {
+  await tester.ensureVisible(finder);
+  await tester.pumpAndSettle();
+  await tester.tap(finder);
+  await tester.pump();
 }
 
 void main() {
@@ -131,7 +139,7 @@ void main() {
       ),
       settings: testSettings(interfaceName: ''),
     );
-    await pumpTailnetApp(tester, api: api, size: const Size(1280, 2100));
+    await pumpTailnetApp(tester, api: api, size: const Size(1280, 3600));
     // Auto-switch lands on settings because interfaceName is empty.
     expect(find.byKey(const Key('settings-page')), findsOneWidget);
     expect(find.byKey(const Key('settings-interface-warning')), findsOneWidget);
@@ -214,7 +222,7 @@ void main() {
   ) async {
     final api = FakeTailnetApi();
     api.updateSettingsGate = Completer<void>();
-    await _openSettings(tester, api: api, size: const Size(1280, 2100));
+    await _openSettings(tester, api: api, size: const Size(1280, 3600));
 
     await tester.tap(find.byKey(const Key('allow-public-switch')));
     await tester.pump();
@@ -267,14 +275,25 @@ void main() {
     expect(find.byKey(const Key('interface-option-Wi-Fi 6')), findsOneWidget);
   });
 
-  testWidgets('exit node picker offers auto:any and online peers', (
+  testWidgets('exit node picker only offers exitNodeOption peers', (
     tester,
   ) async {
     final api = FakeTailnetApi(
       status: testStatus(
         peers: const [
-          Peer(hostname: 'nas', online: true, addresses: ['100.64.0.2']),
-          Peer(hostname: 'phone', online: false),
+          Peer(
+            hostname: 'nas',
+            online: true,
+            exitNodeOption: true,
+            addresses: ['100.64.0.2'],
+          ),
+          Peer(
+            hostname: 'phone',
+            online: false,
+            exitNodeOption: true,
+            addresses: ['100.64.0.4'],
+          ),
+          Peer(hostname: 'laptop', online: true),
         ],
       ),
     );
@@ -284,20 +303,415 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.text('选择出口节点'), findsOneWidget);
     expect(find.byKey(const Key('exit-option-none')), findsOneWidget);
-    expect(find.byKey(const Key('exit-option-auto-any')), findsOneWidget);
     expect(find.byKey(const Key('exit-option-nas')), findsOneWidget);
-    expect(find.byKey(const Key('exit-option-phone')), findsNothing);
+    expect(find.byKey(const Key('exit-option-phone')), findsOneWidget);
+    expect(find.byKey(const Key('exit-option-laptop')), findsNothing);
+    expect(find.byKey(const Key('exit-option-auto-any')), findsNothing);
     expect(find.textContaining('auto:any'), findsWidgets);
     expect(find.text('auto'), findsNothing);
 
-    await tester.tap(find.byKey(const Key('exit-option-auto-any')));
+    await tester.tap(find.byKey(const Key('exit-option-nas')));
     await tester.pumpAndSettle();
     expect(
       tester
           .widget<TextField>(find.byKey(const Key('exit-node-field')))
           .controller!
           .text,
-      'auto:any',
+      'nas',
     );
   });
+
+  testWidgets(
+    'settings expose forwards, proxy auth, default interface and desktop controls',
+    (tester) async {
+      final api = FakeTailnetApi();
+      await _openSettings(tester, api: api);
+
+      expect(find.byKey(const Key('interface-use-default')), findsOneWidget);
+      expect(find.byKey(const Key('forward-add')), findsOneWidget);
+      expect(find.byKey(const Key('forward-list-scroll')), findsOneWidget);
+      expect(find.byKey(const Key('proxy-auth-switch')), findsOneWidget);
+      expect(find.byKey(const Key('proxy-auth-hint')), findsOneWidget);
+      expect(find.byKey(const Key('launch-at-login-switch')), findsOneWidget);
+      expect(find.byKey(const Key('start-minimized-switch')), findsOneWidget);
+      expect(find.byKey(const Key('settings-open-logs')), findsOneWidget);
+      expect(find.byKey(const Key('settings-open-config')), findsOneWidget);
+    },
+  );
+
+  testWidgets('forwards validate duplicates, save and show listener status', (
+    tester,
+  ) async {
+    final api = FakeTailnetApi();
+    await _openSettings(tester, api: api);
+
+    await _tapVisible(tester, find.byKey(const Key('forward-add')));
+    await tester.enterText(
+      find.byKey(const Key('forward-listen-0')),
+      '0.0.0.0:5432',
+    );
+    await tester.enterText(
+      find.byKey(const Key('forward-target-0')),
+      'db.tailnet',
+    );
+    await _tapVisible(tester, find.byKey(const Key('settings-save')));
+    await tester.pumpAndSettle();
+
+    expect(
+      find.text('转发监听地址仅支持回环地址 127.0.0.1、localhost 或 [::1]'),
+      findsOneWidget,
+    );
+    expect(find.text('目标地址需包含显式端口'), findsOneWidget);
+    expect(find.text('请先修正表单中的错误'), findsOneWidget);
+    expect(api.settingsPatches, isEmpty);
+
+    await tester.enterText(
+      find.byKey(const Key('forward-listen-0')),
+      'localhost:7891',
+    );
+    await tester.enterText(
+      find.byKey(const Key('forward-target-0')),
+      'db.tailnet:5432',
+    );
+    await _tapVisible(tester, find.byKey(const Key('settings-save')));
+    await tester.pumpAndSettle();
+    expect(find.text('转发监听地址不能与主代理监听地址重复'), findsOneWidget);
+    expect(api.settingsPatches, isEmpty);
+
+    await tester.enterText(
+      find.byKey(const Key('forward-listen-0')),
+      '127.0.0.1:5432',
+    );
+    await _tapVisible(tester, find.byKey(const Key('forward-add')));
+    await tester.enterText(
+      find.byKey(const Key('forward-listen-1')),
+      'localhost:5432',
+    );
+    await tester.enterText(
+      find.byKey(const Key('forward-target-1')),
+      'other.tailnet:5432',
+    );
+    await _tapVisible(tester, find.byKey(const Key('settings-save')));
+    await tester.pumpAndSettle();
+    expect(find.text('转发监听地址不能重复'), findsWidgets);
+    expect(api.settingsPatches, isEmpty);
+
+    await _tapVisible(tester, find.byKey(const Key('forward-delete-1')));
+    await tester.pumpAndSettle();
+    expect(find.byKey(const Key('forward-row-1')), findsNothing);
+    expect(
+      tester.widget<Text>(find.byKey(const Key('forward-count'))).data,
+      '1/64 条规则',
+    );
+    await _tapVisible(tester, find.byKey(const Key('settings-save')));
+    await tester.pumpAndSettle();
+
+    expect(api.settingsPatches.single, {
+      'forwards': [
+        {'listen': '127.0.0.1:5432', 'target': 'db.tailnet:5432'},
+      ],
+    });
+    expect(find.byKey(const Key('forward-status-0')), findsOneWidget);
+    expect(
+      find.descendant(
+        of: find.byKey(const Key('forward-status-0')),
+        matching: find.text('监听中'),
+      ),
+      findsOneWidget,
+    );
+  });
+
+  testWidgets('forward listener errors from status are shown', (tester) async {
+    final api = FakeTailnetApi(
+      status: testStatus(
+        forwards: const [
+          ForwardRule(listen: '127.0.0.1:5432', target: 'db.tailnet:5432'),
+          ForwardRule(listen: '127.0.0.1:6379', target: 'redis.tailnet:6379'),
+        ],
+        forwardStatuses: const [
+          ForwardStatus(
+            listen: '127.0.0.1:5432',
+            target: 'db.tailnet:5432',
+            listening: false,
+            error: 'port in use',
+          ),
+          ForwardStatus(
+            listen: '127.0.0.1:6379',
+            target: 'redis.tailnet:6379',
+            listening: false,
+          ),
+        ],
+      ),
+      settings: testSettings(
+        forwards: const [
+          ForwardRule(listen: '127.0.0.1:5432', target: 'db.tailnet:5432'),
+          ForwardRule(listen: '127.0.0.1:6379', target: 'redis.tailnet:6379'),
+        ],
+      ),
+    );
+    await _openSettings(tester, api: api);
+
+    expect(find.byKey(const Key('forward-row-0')), findsOneWidget);
+    expect(find.byKey(const Key('forward-row-1')), findsOneWidget);
+    expect(find.byKey(const Key('forward-error-0')), findsOneWidget);
+    expect(find.textContaining('port in use'), findsOneWidget);
+    expect(find.byKey(const Key('forward-status-1')), findsOneWidget);
+    expect(find.byKey(const Key('forward-list-scroll')), findsOneWidget);
+    await tester.drag(
+      find.byKey(const Key('forward-list-scroll')),
+      const Offset(0, -80),
+    );
+    await tester.pumpAndSettle();
+  });
+
+  testWidgets(
+    'proxy auth validates, toggles visibility and saves credentials',
+    (tester) async {
+      final api = FakeTailnetApi();
+      await _openSettings(tester, api: api);
+
+      expect(find.byKey(const Key('proxy-auth-username')), findsNothing);
+      await _tapVisible(tester, find.byKey(const Key('proxy-auth-switch')));
+      await tester.pumpAndSettle();
+      expect(find.byKey(const Key('proxy-auth-username')), findsOneWidget);
+      expect(find.byKey(const Key('proxy-auth-password')), findsOneWidget);
+      expect(find.byKey(const Key('proxy-auth-password-file')), findsOneWidget);
+      expect(find.byKey(const Key('proxy-auth-hint')), findsOneWidget);
+
+      await _tapVisible(tester, find.byKey(const Key('settings-save')));
+      await tester.pumpAndSettle();
+      expect(find.text('启用代理认证时必须填写用户名'), findsOneWidget);
+      expect(find.byKey(const Key('proxy-auth-error')), findsOneWidget);
+      expect(find.text('密码和密码文件至少填写一个'), findsOneWidget);
+      expect(api.settingsPatches, isEmpty);
+
+      await tester.enterText(
+        find.byKey(const Key('proxy-auth-username')),
+        'alice',
+      );
+      await tester.enterText(
+        find.byKey(const Key('proxy-auth-password')),
+        's3cret',
+      );
+      expect(
+        tester
+            .widget<TextField>(find.byKey(const Key('proxy-auth-password')))
+            .obscureText,
+        isTrue,
+      );
+      await _tapVisible(tester, find.byKey(const Key('proxy-auth-visible')));
+      expect(
+        tester
+            .widget<TextField>(find.byKey(const Key('proxy-auth-password')))
+            .obscureText,
+        isFalse,
+      );
+      await _tapVisible(tester, find.byKey(const Key('settings-save')));
+      await tester.pumpAndSettle();
+      expect(api.settingsPatches.last, {
+        'proxyAuth': {
+          'username': 'alice',
+          'password': 's3cret',
+          'passwordFile': '',
+        },
+      });
+
+      await tester.enterText(find.byKey(const Key('proxy-auth-password')), '');
+      await tester.enterText(
+        find.byKey(const Key('proxy-auth-password-file')),
+        r'C:\tailnet\proxy-password.txt',
+      );
+      await _tapVisible(tester, find.byKey(const Key('settings-save')));
+      await tester.pumpAndSettle();
+      expect(api.settingsPatches.last, {
+        'proxyAuth': {
+          'username': 'alice',
+          'password': '',
+          'passwordFile': r'C:\tailnet\proxy-password.txt',
+        },
+      });
+
+      await tester.enterText(
+        find.byKey(const Key('proxy-auth-password')),
+        'both',
+      );
+      final patchCount = api.settingsPatches.length;
+      await _tapVisible(tester, find.byKey(const Key('settings-save')));
+      await tester.pumpAndSettle();
+      expect(find.text('密码和密码文件只能填写一个'), findsOneWidget);
+      expect(api.settingsPatches, hasLength(patchCount));
+
+      await tester.enterText(
+        find.byKey(const Key('proxy-auth-password-file')),
+        '',
+      );
+      await _tapVisible(tester, find.byKey(const Key('proxy-auth-switch')));
+      await tester.pumpAndSettle();
+      expect(find.byKey(const Key('proxy-auth-username')), findsNothing);
+      await _tapVisible(tester, find.byKey(const Key('settings-save')));
+      await tester.pumpAndSettle();
+      expect(api.settingsPatches.last, {
+        'proxyAuth': {'username': '', 'password': '', 'passwordFile': ''},
+      });
+    },
+  );
+
+  testWidgets('use current default interface selects and saves it', (
+    tester,
+  ) async {
+    final api = FakeTailnetApi(
+      status: testStatus(interfaceName: 'Ethernet'),
+      settings: testSettings(interfaceName: 'Ethernet'),
+    );
+    await _openSettings(tester, api: api);
+
+    expect(
+      tester
+          .widget<Text>(find.byKey(const Key('settings-interface-value')))
+          .data,
+      'Ethernet · 10.0.0.8/24',
+    );
+
+    await _tapVisible(tester, find.byKey(const Key('interface-use-default')));
+    await tester.pumpAndSettle();
+    expect(
+      tester
+          .widget<Text>(find.byKey(const Key('settings-interface-value')))
+          .data,
+      'WLAN · 192.168.1.20/24',
+    );
+    expect(find.textContaining('已选择默认网卡 WLAN'), findsOneWidget);
+
+    await _tapVisible(tester, find.byKey(const Key('settings-save')));
+    await tester.pumpAndSettle();
+    expect(api.settingsPatches.single, {'interfaceName': 'WLAN'});
+  });
+
+  testWidgets('desktop switches persist and launch-at-login handles errors', (
+    tester,
+  ) async {
+    final api = FakeTailnetApi();
+    final registry = FakeStartupRegistry();
+    final harness = await pumpTailnetApp(
+      tester,
+      api: api,
+      size: const Size(1280, 3600),
+      startupRegistry: registry,
+    );
+    await tester.tap(find.byKey(const Key('nav-settings')));
+    await tester.pumpAndSettle();
+
+    registry.writeGate = Completer<void>();
+    await _tapVisible(tester, find.byKey(const Key('launch-at-login-switch')));
+    await tester.pump();
+    expect(
+      tester
+          .widget<Switch>(find.byKey(const Key('launch-at-login-switch')))
+          .onChanged,
+      isNull,
+    );
+    registry.writeGate!.complete();
+    await tester.pumpAndSettle();
+    expect(registry.writes.single, (
+      enabled: true,
+      executablePath: r'C:\Program Files\tailnet\tailnet.exe',
+    ));
+    expect(
+      tester
+          .widget<Switch>(find.byKey(const Key('launch-at-login-switch')))
+          .value,
+      isTrue,
+    );
+    expect(harness.preferencesStore.value.launchAtLogin, isTrue);
+
+    await _tapVisible(tester, find.byKey(const Key('launch-at-login-switch')));
+    await tester.pumpAndSettle();
+    expect(registry.writes.last.enabled, isFalse);
+    expect(
+      tester
+          .widget<Switch>(find.byKey(const Key('launch-at-login-switch')))
+          .value,
+      isFalse,
+    );
+
+    registry.writeError = const StartupRegistryException('registry denied');
+    await _tapVisible(tester, find.byKey(const Key('launch-at-login-switch')));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('registry denied'), findsOneWidget);
+    expect(
+      tester
+          .widget<Switch>(find.byKey(const Key('launch-at-login-switch')))
+          .value,
+      isFalse,
+    );
+
+    registry.writeError = null;
+    await _tapVisible(tester, find.byKey(const Key('start-minimized-switch')));
+    await tester.pumpAndSettle();
+    expect(harness.preferencesStore.value.startMinimized, isTrue);
+    expect(
+      tester
+          .widget<Switch>(find.byKey(const Key('start-minimized-switch')))
+          .value,
+      isTrue,
+    );
+
+    await _tapVisible(tester, find.byKey(const Key('settings-auto-open-auth')));
+    await tester.pumpAndSettle();
+    expect(harness.preferencesStore.value.autoOpenAuthUrl, isFalse);
+    expect(
+      tester
+          .widget<Switch>(find.byKey(const Key('settings-auto-open-auth')))
+          .value,
+      isFalse,
+    );
+  });
+
+  testWidgets(
+    'open log and config directories run asynchronously with errors',
+    (tester) async {
+      final api = FakeTailnetApi(
+        status: testStatus(
+          dataDir: r'C:\Users\test\AppData\Roaming\tailnet',
+          configPath:
+              r'C:\Users\test\AppData\Roaming\tailnet-custom\config.json',
+        ),
+        settings: testSettings(
+          dataDir: r'C:\Users\test\AppData\Roaming\tailnet',
+          configPath:
+              r'C:\Users\test\AppData\Roaming\tailnet-custom\config.json',
+        ),
+      );
+      final gate = Completer<void>();
+      final opened = <String>[];
+      var fail = false;
+      await pumpTailnetApp(
+        tester,
+        api: api,
+        size: const Size(1280, 3600),
+        directoryOpener: (path) async {
+          if (fail) {
+            throw StateError('explorer failed');
+          }
+          opened.add(path);
+          await gate.future;
+        },
+      );
+      await tester.tap(find.byKey(const Key('nav-settings')));
+      await tester.pumpAndSettle();
+
+      await _tapVisible(tester, find.byKey(const Key('settings-open-logs')));
+      await tester.pump();
+      expect(find.text('打开中…'), findsOneWidget);
+      gate.complete();
+      await tester.pumpAndSettle();
+      expect(opened, [r'C:\Users\test\AppData\Roaming\tailnet']);
+      expect(find.text('已打开日志目录'), findsOneWidget);
+
+      fail = true;
+      await _tapVisible(tester, find.byKey(const Key('settings-open-config')));
+      await tester.pumpAndSettle();
+      expect(find.textContaining('explorer failed'), findsOneWidget);
+    },
+  );
 }

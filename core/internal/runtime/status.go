@@ -5,6 +5,7 @@ import (
 	"net/netip"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/metacubex/tailscale/ipn/ipnstate"
 	"github.com/metacubex/tailscale/tailcfg"
@@ -110,15 +111,21 @@ func buildPeers(peers map[key.NodePublic]*ipnstate.PeerStatus, derpMap *tailcfg.
 		}
 		relay := strings.TrimSpace(peer.Relay)
 		result = append(result, Peer{
-			Hostname:  hostname,
-			OS:        peer.OS,
-			Online:    peer.Online,
-			Active:    peer.Active,
-			Direct:    peer.CurAddr != "",
-			PeerRelay: peer.PeerRelay,
-			Relay:     relay,
-			RelayName: relayName(derpMap, relay),
-			Addresses: addresses,
+			ID:             string(peer.ID),
+			Hostname:       hostname,
+			OS:             peer.OS,
+			Online:         peer.Online,
+			Active:         peer.Active,
+			Direct:         peer.CurAddr != "",
+			PeerRelay:      peer.PeerRelay,
+			Relay:          relay,
+			RelayName:      relayName(derpMap, relay),
+			ExitNodeOption: peer.ExitNodeOption,
+			ExitNode:       peer.ExitNode,
+			RxBytes:        peer.RxBytes,
+			TxBytes:        peer.TxBytes,
+			LastSeen:       formatLastSeen(peer.LastSeen),
+			Addresses:      addresses,
 		})
 	}
 	sort.Slice(result, func(i, j int) bool {
@@ -155,6 +162,8 @@ func buildStatusFromLocal(cfg config.Config, status *ipnstate.Status, derpMap *t
 		Health:    []string{},
 		Routes:    []string{},
 		Peers:     []Peer{},
+		ExitNode:  cfg.ExitNode,
+		Forwards:  baseForwardStatuses(cfg.Forwards),
 		Config:    cfg,
 	}
 	if status == nil {
@@ -180,6 +189,24 @@ func buildStatusFromLocal(cfg config.Config, status *ipnstate.Status, derpMap *t
 	result.Routes = collectRoutes(status.Peer)
 	result.Peers = buildPeers(status.Peer, derpMap)
 	return result
+}
+
+func formatLastSeen(value time.Time) string {
+	if value.IsZero() {
+		return ""
+	}
+	return value.UTC().Format(time.RFC3339)
+}
+
+func baseForwardStatuses(rules []config.Forward) []ForwardStatus {
+	statuses := make([]ForwardStatus, 0, len(rules))
+	for _, rule := range rules {
+		statuses = append(statuses, ForwardStatus{
+			Listen: rule.Listen,
+			Target: rule.Target,
+		})
+	}
+	return statuses
 }
 
 func contractState(backendState string) string {

@@ -32,6 +32,7 @@ enum CoreState {
 @immutable
 class Peer {
   const Peer({
+    this.id = '',
     this.hostname = '',
     this.os = '',
     this.online = false,
@@ -40,11 +41,17 @@ class Peer {
     this.peerRelay = '',
     this.relay = '',
     this.relayName = '',
+    this.exitNodeOption = false,
+    this.exitNode = false,
+    this.rxBytes = 0,
+    this.txBytes = 0,
+    this.lastSeen = '',
     this.addresses = const [],
   });
 
   factory Peer.fromJson(Map<String, Object?> json) {
     return Peer(
+      id: stringValue(json['id']),
       hostname: stringValue(json['hostname']),
       os: stringValue(json['os']),
       online: boolValue(json['online']),
@@ -53,10 +60,16 @@ class Peer {
       peerRelay: stringValue(json['peerRelay']),
       relay: stringValue(json['relay']),
       relayName: stringValue(json['relayName']),
+      exitNodeOption: boolValue(json['exitNodeOption']),
+      exitNode: boolValue(json['exitNode']),
+      rxBytes: intValue(json['rxBytes']),
+      txBytes: intValue(json['txBytes']),
+      lastSeen: stringValue(json['lastSeen']),
       addresses: stringListValue(json['addresses']),
     );
   }
 
+  final String id;
   final String hostname;
   final String os;
   final bool online;
@@ -65,6 +78,11 @@ class Peer {
   final String peerRelay;
   final String relay;
   final String relayName;
+  final bool exitNodeOption;
+  final bool exitNode;
+  final int rxBytes;
+  final int txBytes;
+  final String lastSeen;
   final List<String> addresses;
 
   String get relayLabel => relayName.isNotEmpty ? relayName : relay;
@@ -73,6 +91,8 @@ class Peer {
       peerRelay.isNotEmpty || relay.isNotEmpty || relayName.isNotEmpty;
 
   String? get primaryAddress => addresses.isEmpty ? null : addresses.first;
+
+  bool get hasTraffic => rxBytes > 0 || txBytes > 0;
 }
 
 @immutable
@@ -81,18 +101,50 @@ class ProxyStatus {
     this.listening = false,
     this.address = '',
     this.error = '',
+    this.protocols = const ['http', 'socks5'],
   });
 
   factory ProxyStatus.fromJson(Map<String, Object?> json) {
+    final rawProtocols = json['protocols'];
     return ProxyStatus(
       listening: boolValue(json['listening']),
       address: stringValue(json['address']),
       error: stringValue(json['error']),
+      protocols: rawProtocols is List
+          ? stringListValue(rawProtocols)
+          : const ['http', 'socks5'],
     );
   }
 
   final bool listening;
   final String address;
+  final String error;
+  final List<String> protocols;
+
+  bool get hasError => error.trim().isNotEmpty;
+}
+
+@immutable
+class ForwardStatus {
+  const ForwardStatus({
+    this.listen = '',
+    this.target = '',
+    this.listening = false,
+    this.error = '',
+  });
+
+  factory ForwardStatus.fromJson(Map<String, Object?> json) {
+    return ForwardStatus(
+      listen: stringValue(json['listen']),
+      target: stringValue(json['target']),
+      listening: boolValue(json['listening']),
+      error: stringValue(json['error']),
+    );
+  }
+
+  final String listen;
+  final String target;
+  final bool listening;
   final String error;
 
   bool get hasError => error.trim().isNotEmpty;
@@ -136,6 +188,8 @@ class CoreStatus {
     this.health = const [],
     this.routes = const [],
     this.peers = const [],
+    this.exitNode = '',
+    this.forwards = const [],
     this.config = const Config(),
     this.proxy = const ProxyStatus(),
     this.interface = const InterfaceStatus(),
@@ -145,6 +199,9 @@ class CoreStatus {
   });
 
   factory CoreStatus.fromJson(Map<String, Object?> json) {
+    final config = Config.fromJson(mapValue(json['config']));
+    final rawExitNode = json['exitNode'];
+    final rawForwards = json['forwards'];
     return CoreStatus(
       state: CoreState.fromWire(json['state']),
       backendState: stringValue(json['backendState']),
@@ -159,7 +216,17 @@ class CoreStatus {
       peers: [
         for (final item in mapListValue(json['peers'])) Peer.fromJson(item),
       ],
-      config: Config.fromJson(mapValue(json['config'])),
+      exitNode: rawExitNode is String ? rawExitNode : config.exitNode,
+      forwards: rawForwards is List
+          ? [
+              for (final item in mapListValue(rawForwards))
+                ForwardStatus.fromJson(item),
+            ]
+          : [
+              for (final rule in config.forwards)
+                ForwardStatus(listen: rule.listen, target: rule.target),
+            ],
+      config: config,
       proxy: ProxyStatus.fromJson(mapValue(json['proxy'])),
       interface: InterfaceStatus.fromJson(mapValue(json['interface'])),
       dataDir: stringValue(json['dataDir']),
@@ -179,6 +246,8 @@ class CoreStatus {
   final List<String> health;
   final List<String> routes;
   final List<Peer> peers;
+  final String exitNode;
+  final List<ForwardStatus> forwards;
   final Config config;
   final ProxyStatus proxy;
   final InterfaceStatus interface;
@@ -198,6 +267,14 @@ class CoreStatus {
   List<Peer> get offlinePeers =>
       peers.where((peer) => !peer.online).toList(growable: false);
 
+  List<Peer> get exitNodeOptions =>
+      peers.where((peer) => peer.exitNodeOption).toList(growable: false);
+
+  String get effectiveExitNode {
+    final root = exitNode.trim();
+    return root.isNotEmpty ? root : config.exitNode.trim();
+  }
+
   CoreStatus copyWith({
     CoreState? state,
     String? backendState,
@@ -210,6 +287,8 @@ class CoreStatus {
     List<String>? health,
     List<String>? routes,
     List<Peer>? peers,
+    String? exitNode,
+    List<ForwardStatus>? forwards,
     Config? config,
     ProxyStatus? proxy,
     InterfaceStatus? interface,
@@ -229,6 +308,8 @@ class CoreStatus {
       health: health ?? this.health,
       routes: routes ?? this.routes,
       peers: peers ?? this.peers,
+      exitNode: exitNode ?? this.exitNode,
+      forwards: forwards ?? this.forwards,
       config: config ?? this.config,
       proxy: proxy ?? this.proxy,
       interface: interface ?? this.interface,

@@ -11,11 +11,17 @@ import (
 	"net/http/httputil"
 	"net/netip"
 	"net/url"
+	"reflect"
 	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/metacubex/tailscale/net/proxymux"
+	"github.com/metacubex/tailscale/net/socks5"
+
+	"github.com/Gitidmask/tailnet/core/internal/config"
 )
 
 const (
@@ -36,8 +42,16 @@ type Dialer interface {
 }
 
 type Status struct {
+	Listening bool     `json:"listening"`
+	Address   string   `json:"address"`
+	Protocols []string `json:"protocols"`
+	Error     string   `json:"error"`
+}
+
+type ForwardStatus struct {
+	Listen    string `json:"listen"`
+	Target    string `json:"target"`
 	Listening bool   `json:"listening"`
-	Address   string `json:"address"`
 	Error     string `json:"error"`
 }
 
@@ -46,18 +60,34 @@ type Server struct {
 	logger      *log.Logger
 	dialTimeout time.Duration
 	allowPublic atomic.Bool
+	transport   *http.Transport
+
+	authMu  sync.RWMutex
+	auth    authSnapshot
+	authErr string
 
 	opMu sync.Mutex
 	mu   sync.Mutex
 
-	wanted     bool
-	listening  bool
-	listener   net.Listener
-	httpServer *http.Server
-	address    string
-	listenErr  string
-	tracker    *connTracker
+	wanted    bool
+	listening bool
+	address   string
+	listenErr string
+	configDir string
+	main      *mainRuntime
+	forwards  []*forwardRuntime
 }
+
+type mainRuntime struct {
+	rawListener   net.Listener
+	httpListener  net.Listener
+	socksListener net.Listener
+	httpServer    *http.Server
+	tracker       *connTracker
+	closeOnce     sync.Once
+}
+
+type planContextKey struct{}
 
 func New(dialer Dialer, allowPublic bool, logger *log.Logger) *Server {
 	if logger == nil {
@@ -69,7 +99,35 @@ func New(dialer Dialer, allowPublic bool, logger *log.Logger) *Server {
 		dialTimeout: defaultDialTimeout,
 	}
 	server.allowPublic.Store(allowPublic)
+	server.transport = &http.Transport{
+		Proxy:               nil,
+		DisableCompression:  true,
+		ForceAttemptHTTP2:   false,
+		MaxIdleConnsPerHost: 32,
+		IdleConnTimeout:     90 * time.Second,
+		DialContext:         server.dialWithPlan,
+	}
 	return server
+}
+
+func (s *Server) Configure(cfg config.Config, configDir string) {
+	s.opMu.Lock()
+	defer s.opMu.Unlock()
+
+	s.allowPublic.Store(cfg.AllowPublic)
+	s.mu.Lock()
+	main := s.detachMainLocked()
+	handles := s.detachForwardsLocked()
+	s.forwards = makeForwardRuntimes(cfg.Forwards)
+	s.configDir = configDir
+	s.mu.Unlock()
+
+	shutdownMain(main)
+	shutdownForwardHandles(handles)
+	s.transport.CloseIdleConnections()
+
+	credentials, err := config.ResolveProxyAuth(cfg.ProxyAuth, configDir)
+	s.setAuth(credentials, err)
 }
 
 func (s *Server) SetAllowPublic(value bool) {
@@ -79,146 +137,207 @@ func (s *Server) SetAllowPublic(value bool) {
 func (s *Server) Start(address string) error {
 	s.opMu.Lock()
 	defer s.opMu.Unlock()
-	s.mu.Lock()
-	s.wanted = true
-	srv, listener, tracker := s.detachLocked()
-	s.mu.Unlock()
-	shutdownDetached(srv, listener, tracker)
 
 	s.mu.Lock()
-	defer s.mu.Unlock()
-	if !s.wanted {
-		return nil
-	}
-	return s.startLocked(address)
+	s.wanted = true
+	main := s.detachMainLocked()
+	handles := s.detachForwardsLocked()
+	s.mu.Unlock()
+	shutdownMain(main)
+	shutdownForwardHandles(handles)
+	s.transport.CloseIdleConnections()
+
+	return s.startAllLocked(address)
 }
 
 func (s *Server) Stop() error {
 	s.opMu.Lock()
 	defer s.opMu.Unlock()
+
 	s.mu.Lock()
 	s.wanted = false
-	srv, listener, tracker := s.detachLocked()
+	main := s.detachMainLocked()
+	handles := s.detachForwardsLocked()
 	s.mu.Unlock()
-	shutdownDetached(srv, listener, tracker)
+	shutdownMain(main)
+	shutdownForwardHandles(handles)
+	s.transport.CloseIdleConnections()
 	return nil
 }
 
 func (s *Server) Rebind(address string) error {
 	s.opMu.Lock()
 	defer s.opMu.Unlock()
+
 	s.mu.Lock()
 	if !s.wanted {
 		s.mu.Unlock()
 		return nil
 	}
-	srv, listener, tracker := s.detachLocked()
+	main := s.detachMainLocked()
 	s.mu.Unlock()
-	shutdownDetached(srv, listener, tracker)
+	shutdownMain(main)
+	s.transport.CloseIdleConnections()
 
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if !s.wanted {
-		return nil
+	if _, authErr := s.authState(); authErr != "" {
+		s.mu.Lock()
+		s.address = address
+		s.listenErr = ""
+		s.mu.Unlock()
+		return errors.New(authErr)
 	}
-	return s.startLocked(address)
+	if err := s.startMainLocked(address); err != nil {
+		return err
+	}
+	s.startForwardsIfNeeded()
+	return nil
 }
 
-func (s *Server) startLocked(address string) error {
-	s.address = address
-	s.listenErr = ""
-	tracker := newConnTracker()
+func (s *Server) startAllLocked(address string) error {
+	if _, authErr := s.authState(); authErr != "" {
+		s.mu.Lock()
+		s.address = address
+		s.listening = false
+		s.listenErr = ""
+		s.mu.Unlock()
+		return errors.New(authErr)
+	}
+	if err := s.startMainLocked(address); err != nil {
+		return err
+	}
+	s.startForwards()
+	return nil
+}
+
+func (s *Server) startMainLocked(address string) error {
 	rawListener, err := net.Listen("tcp", address)
 	if err != nil {
+		s.mu.Lock()
+		s.address = address
 		s.listening = false
-		s.listener = nil
-		s.httpServer = nil
-		s.tracker = nil
 		s.listenErr = err.Error()
+		s.mu.Unlock()
 		s.logf("proxy: listen %s: %v", address, err)
 		return fmt.Errorf("listen %s: %w", address, err)
 	}
-	listener := &trackingListener{Listener: rawListener, tracker: tracker}
+	tracker := newConnTracker()
+	tracked := &trackingListener{Listener: rawListener, tracker: tracker}
+	socksListener, httpListener := proxymux.SplitSOCKSAndHTTP(tracked)
+	socksWrapped := &socksHandshakeListener{Listener: socksListener, server: s}
 	httpServer := &http.Server{
 		Handler:           s,
 		ReadHeaderTimeout: readHeaderTimeout,
 		IdleTimeout:       2 * time.Minute,
 	}
-	s.listener = listener
-	s.tracker = tracker
-	s.httpServer = httpServer
+	socksServer := &socks5.Server{
+		Logf:   s.logf,
+		Dialer: s.socksDial,
+	}
+	rt := &mainRuntime{
+		rawListener:   rawListener,
+		httpListener:  httpListener,
+		socksListener: socksWrapped,
+		httpServer:    httpServer,
+		tracker:       tracker,
+	}
+
+	s.mu.Lock()
+	s.main = rt
+	s.address = address
 	s.listening = true
+	s.listenErr = ""
+	s.mu.Unlock()
 
 	go func() {
-		err := httpServer.Serve(listener)
-		if err == nil || errors.Is(err, http.ErrServerClosed) {
-			return
+		err := httpServer.Serve(httpListener)
+		if err != nil && !errors.Is(err, http.ErrServerClosed) && !errors.Is(err, net.ErrClosed) {
+			s.handleMainServeError(rt, err)
 		}
-		s.mu.Lock()
-		current := s.httpServer == httpServer
-		if current {
-			s.listening = false
-			s.httpServer = nil
-			s.listener = nil
-			s.tracker = nil
-			s.listenErr = err.Error()
-		}
-		s.mu.Unlock()
-		if current {
-			s.logf("proxy: serve %s: %v", address, err)
+	}()
+	go func() {
+		err := socksServer.Serve(socksWrapped)
+		if err != nil && !errors.Is(err, net.ErrClosed) {
+			s.handleMainServeError(rt, err)
 		}
 	}()
 	return nil
 }
 
-func (s *Server) detachLocked() (*http.Server, net.Listener, *connTracker) {
-	srv := s.httpServer
-	listener := s.listener
-	tracker := s.tracker
-	s.listening = false
-	s.httpServer = nil
-	s.listener = nil
-	s.tracker = nil
-	s.listenErr = ""
-	return srv, listener, tracker
-}
-
-func shutdownDetached(srv *http.Server, listener net.Listener, tracker *connTracker) {
-	if listener != nil {
-		_ = listener.Close()
+func (s *Server) handleMainServeError(rt *mainRuntime, err error) {
+	s.mu.Lock()
+	current := s.main == rt
+	if current {
+		s.main = nil
+		s.listening = false
+		s.listenErr = err.Error()
 	}
-	if tracker != nil {
-		tracker.CloseAll()
-	}
-	if srv == nil {
+	s.mu.Unlock()
+	if !current {
 		return
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
-	defer cancel()
-	if err := srv.Shutdown(ctx); err != nil {
-		_ = srv.Close()
+	shutdownMain(rt)
+	s.logf("proxy: serve %s: %v", s.address, err)
+}
+
+func (s *Server) detachMainLocked() *mainRuntime {
+	rt := s.main
+	s.main = nil
+	s.listening = false
+	s.listenErr = ""
+	return rt
+}
+
+func shutdownMain(rt *mainRuntime) {
+	if rt == nil {
+		return
 	}
+	rt.closeOnce.Do(func() {
+		if rt.socksListener != nil {
+			_ = rt.socksListener.Close()
+		}
+		if rt.httpListener != nil {
+			_ = rt.httpListener.Close()
+		}
+		if rt.rawListener != nil {
+			_ = rt.rawListener.Close()
+		}
+		if rt.tracker != nil {
+			rt.tracker.CloseAll()
+		}
+		if rt.httpServer == nil {
+			return
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
+		defer cancel()
+		if err := rt.httpServer.Shutdown(ctx); err != nil {
+			_ = rt.httpServer.Close()
+		}
+	})
 }
 
 func (s *Server) Status(fallbackAddress string) Status {
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	address := s.address
-	if (!s.listening && fallbackAddress != "") || address == "" {
+	listening := s.listening
+	listenErr := s.listenErr
+	s.mu.Unlock()
+	_, authErr := s.authState()
+	if (!listening && fallbackAddress != "") || address == "" {
 		address = fallbackAddress
 	}
 	return Status{
-		Listening: s.listening,
+		Listening: listening,
 		Address:   address,
-		Error:     s.listenErr,
+		Protocols: config.ProxyProtocols(),
+		Error:     joinNonEmpty(authErr, listenErr),
 	}
 }
 
 func (s *Server) ListenAddress() string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.listener != nil {
-		return s.listener.Addr().String()
+	if s.main != nil && s.main.rawListener != nil {
+		return s.main.rawListener.Addr().String()
 	}
 	return s.address
 }
@@ -229,7 +348,49 @@ func (s *Server) dialResolved(ctx context.Context, network string, address netip
 	return s.dialer.DialResolved(dialCtx, network, address)
 }
 
+func (s *Server) dialWithPlan(ctx context.Context, network, _ string) (net.Conn, error) {
+	plan, ok := ctx.Value(planContextKey{}).(Plan)
+	if !ok || !plan.AddrPort.IsValid() || plan.AddrPort.Port() == 0 {
+		return nil, errors.New("proxy request missing dial plan")
+	}
+	return s.dialResolved(ctx, network, plan.AddrPort)
+}
+
+func (s *Server) dialTarget(ctx context.Context, network, address string) (net.Conn, error) {
+	host, port, normalized, err := parseHostPort(address, 0)
+	if err != nil {
+		return nil, fmt.Errorf("invalid target %q: %w", address, err)
+	}
+	plan, status, message, planErr := s.authorize(ctx, target{host: host, port: port, address: normalized})
+	if status != 0 {
+		if planErr != nil {
+			return nil, planErr
+		}
+		return nil, errors.New(message)
+	}
+	if planErr != nil {
+		return nil, planErr
+	}
+	return s.dialResolved(ctx, network, plan.AddrPort)
+}
+
+func (s *Server) socksDial(ctx context.Context, network, address string) (net.Conn, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	} else {
+		ctx = context.WithoutCancel(ctx)
+	}
+	dialCtx, cancel := context.WithTimeout(ctx, s.dialTimeout)
+	defer cancel()
+	return s.dialTarget(dialCtx, network, address)
+}
+
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if !s.checkHTTPAuth(r) {
+		w.Header().Set("Proxy-Authenticate", `Basic realm="tailnet"`)
+		http.Error(w, "proxy authentication required", http.StatusProxyAuthRequired)
+		return
+	}
 	if r.Method == http.MethodConnect {
 		s.handleConnect(w, r)
 		return
@@ -252,15 +413,19 @@ func (s *Server) handleConnect(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "invalid CONNECT target", http.StatusBadRequest)
 		return
 	}
-	plan, status, message, err := s.authorize(r.Context(), target)
-	if err != nil {
-		s.logf("proxy: CONNECT plan failed target=%s: %v", target.address, err)
-		http.Error(w, "upstream request failed", http.StatusBadGateway)
+	plan, status, message, planErr := s.authorize(r.Context(), target)
+	if status != 0 {
+		if planErr != nil {
+			s.logf("proxy: CONNECT plan failed target=%s: %v", target.address, planErr)
+		} else {
+			s.logf("proxy: deny CONNECT target=%s: %s", target.address, message)
+		}
+		http.Error(w, message, status)
 		return
 	}
-	if status != 0 {
-		s.logf("proxy: deny CONNECT target=%s: %s", target.address, message)
-		http.Error(w, message, status)
+	if planErr != nil {
+		s.logf("proxy: CONNECT plan failed target=%s: %v", target.address, planErr)
+		http.Error(w, "upstream request failed", http.StatusBadGateway)
 		return
 	}
 	upstream, err := s.dialResolved(r.Context(), "tcp", plan.AddrPort)
@@ -320,32 +485,26 @@ func (s *Server) handleHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "invalid target", http.StatusBadRequest)
 		return
 	}
-	plan, status, message, err := s.authorize(r.Context(), target)
-	if err != nil {
-		s.logf("proxy: HTTP plan failed target=%s: %v", target.address, err)
-		http.Error(w, "upstream request failed", http.StatusBadGateway)
-		return
-	}
+	plan, status, message, planErr := s.authorize(r.Context(), target)
 	if status != 0 {
-		s.logf("proxy: deny HTTP target=%s: %s", target.address, message)
+		if planErr != nil {
+			s.logf("proxy: HTTP plan failed target=%s: %v", target.address, planErr)
+		} else {
+			s.logf("proxy: deny HTTP target=%s: %s", target.address, message)
+		}
 		http.Error(w, message, status)
 		return
 	}
-
-	transport := &http.Transport{
-		Proxy:               nil,
-		DisableCompression:  true,
-		ForceAttemptHTTP2:   false,
-		MaxIdleConnsPerHost: 32,
-		IdleConnTimeout:     90 * time.Second,
-		DialContext: func(ctx context.Context, network, _ string) (net.Conn, error) {
-			return s.dialResolved(ctx, network, plan.AddrPort)
-		},
+	if planErr != nil {
+		s.logf("proxy: HTTP plan failed target=%s: %v", target.address, planErr)
+		http.Error(w, "upstream request failed", http.StatusBadGateway)
+		return
 	}
-	defer transport.CloseIdleConnections()
 
+	proxyCtx := context.WithValue(r.Context(), planContextKey{}, plan)
+	r = r.WithContext(proxyCtx)
 	proxy := &httputil.ReverseProxy{
-		Transport:     transport,
+		Transport:     s.transport,
 		FlushInterval: -1,
 		Rewrite: func(pr *httputil.ProxyRequest) {
 			pr.Out.URL.Scheme = target.scheme
@@ -364,17 +523,34 @@ func (s *Server) handleHTTP(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) authorize(ctx context.Context, target target) (Plan, int, string, error) {
+	allowPublic := s.allowPublic.Load()
 	if addr, err := netip.ParseAddr(target.host); err == nil && isBlockedAddress(addr) {
 		return Plan{}, http.StatusForbidden, blockedTargetMessage, nil
 	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if _, ok := ctx.Deadline(); !ok {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, s.dialTimeout)
+		defer cancel()
+	}
 	plan, err := s.dialer.Plan(ctx, "tcp", target.address)
 	if err != nil {
-		return Plan{}, http.StatusBadGateway, "", fmt.Errorf("plan target %s: %w", target.address, err)
+		wrapped := fmt.Errorf("plan target %s: %w", target.address, err)
+		if !allowPublic {
+			return Plan{}, http.StatusForbidden, "target not in tailnet", wrapped
+		}
+		return Plan{}, http.StatusBadGateway, "upstream request failed", wrapped
 	}
 	if !plan.AddrPort.IsValid() || plan.AddrPort.Port() == 0 {
-		return Plan{}, http.StatusBadGateway, "", fmt.Errorf("plan target %s returned invalid address", target.address)
+		wrapped := fmt.Errorf("plan target %s returned invalid address", target.address)
+		if !allowPublic {
+			return Plan{}, http.StatusForbidden, "target not in tailnet", wrapped
+		}
+		return Plan{}, http.StatusBadGateway, "upstream request failed", wrapped
 	}
-	if allowed, reason := decideTarget(target.host, plan, s.allowPublic.Load()); !allowed {
+	if allowed, reason := decideTarget(target.host, plan, allowPublic); !allowed {
 		return plan, http.StatusForbidden, reason, nil
 	}
 	return plan, 0, "", nil
@@ -540,15 +716,51 @@ func tunnel(clientConn, upstream net.Conn) {
 }
 
 func closeWrite(conn net.Conn) {
-	if writer, ok := conn.(interface{ CloseWrite() error }); ok {
-		_ = writer.CloseWrite()
+	for conn != nil {
+		if writer, ok := conn.(interface{ CloseWrite() error }); ok {
+			_ = writer.CloseWrite()
+			return
+		}
+		next, ok := embeddedConn(conn)
+		if !ok || next == conn {
+			return
+		}
+		conn = next
 	}
+}
+
+func embeddedConn(conn net.Conn) (net.Conn, bool) {
+	value := reflect.ValueOf(conn)
+	if value.Kind() != reflect.Pointer || value.IsNil() {
+		return nil, false
+	}
+	elem := value.Elem()
+	if elem.Kind() != reflect.Struct {
+		return nil, false
+	}
+	field := elem.FieldByName("Conn")
+	if !field.IsValid() || !field.CanInterface() {
+		return nil, false
+	}
+	inner, ok := field.Interface().(net.Conn)
+	return inner, ok
 }
 
 func (s *Server) logf(format string, args ...any) {
 	if s.logger != nil {
 		s.logger.Printf(format, args...)
 	}
+}
+
+func joinNonEmpty(values ...string) string {
+	parts := make([]string, 0, len(values))
+	for _, value := range values {
+		value = strings.TrimSpace(value)
+		if value != "" {
+			parts = append(parts, value)
+		}
+	}
+	return strings.Join(parts, "; ")
 }
 
 type connTracker struct {
@@ -620,7 +832,7 @@ type trackedConn struct {
 
 func (c *trackedConn) Close() error {
 	err := c.Conn.Close()
-	c.closeOnce.Do(func() { c.tracker.remove(c) })
+	c.closeOnce.Do(func() { c.tracker.remove(c.Conn) })
 	return err
 }
 

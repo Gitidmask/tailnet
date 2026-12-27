@@ -16,6 +16,7 @@ type InterfaceInfo struct {
 	Addresses []string `json:"addresses"`
 	Up        bool     `json:"up"`
 	Loopback  bool     `json:"loopback"`
+	Default   bool     `json:"default"`
 }
 
 func ListInterfaces() ([]InterfaceInfo, error) {
@@ -23,6 +24,7 @@ func ListInterfaces() ([]InterfaceInfo, error) {
 	if err != nil {
 		return nil, fmt.Errorf("list network interfaces: %w", err)
 	}
+	defaultIndex := defaultInterfaceIndex()
 	interfaces := make([]InterfaceInfo, 0, len(rawInterfaces))
 	for _, raw := range rawInterfaces {
 		addresses, err := interfaceAddresses(raw)
@@ -35,6 +37,7 @@ func ListInterfaces() ([]InterfaceInfo, error) {
 			Addresses: addresses,
 			Up:        raw.Flags&net.FlagUp != 0,
 			Loopback:  raw.Flags&net.FlagLoopback != 0,
+			Default:   defaultIndex > 0 && raw.Index == defaultIndex,
 		})
 	}
 	sortInterfaces(interfaces)
@@ -53,12 +56,14 @@ func Validate(name string) (InterfaceInfo, error) {
 	if err != nil {
 		return InterfaceInfo{}, fmt.Errorf("list addresses for interface %q: %w", name, err)
 	}
+	defaultIndex := defaultInterfaceIndex()
 	info := InterfaceInfo{
 		Name:      raw.Name,
 		Index:     raw.Index,
 		Addresses: addresses,
 		Up:        raw.Flags&net.FlagUp != 0,
 		Loopback:  raw.Flags&net.FlagLoopback != 0,
+		Default:   defaultIndex > 0 && raw.Index == defaultIndex,
 	}
 	if err := validateInfo(info); err != nil {
 		return InterfaceInfo{}, err

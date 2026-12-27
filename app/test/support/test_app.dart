@@ -1,19 +1,61 @@
+import 'dart:async';
+
 import 'package:flutter/foundation.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:tailnet/src/app.dart';
+import 'package:tailnet/src/desktop/startup_registry.dart';
 import 'package:tailnet/src/desktop/tray_controller.dart';
 import 'package:tailnet/src/desktop/window_controller.dart';
+import 'package:tailnet/src/models/models.dart';
+import 'package:tailnet/src/state/preferences_controller.dart';
 import 'package:tailnet/src/state/providers.dart';
 
 import 'fake_tailnet_api.dart';
+
+class FakeStartupRegistry implements StartupRegistry {
+  String? value;
+  Object? readError;
+  Object? writeError;
+  Completer<void>? writeGate;
+  final List<({bool enabled, String executablePath})> writes = [];
+
+  @override
+  Future<String?> read() async {
+    final error = readError;
+    if (error != null) {
+      throw error;
+    }
+    return value;
+  }
+
+  @override
+  Future<void> setEnabled(
+    bool enabled, {
+    required String executablePath,
+  }) async {
+    final gate = writeGate;
+    if (gate != null) {
+      await gate.future;
+    }
+    final error = writeError;
+    if (error != null) {
+      throw error;
+    }
+    writes.add((enabled: enabled, executablePath: executablePath));
+    value = enabled ? buildStartupCommand(executablePath) : null;
+  }
+}
 
 class TestHarness {
   TestHarness({
     required this.api,
     required this.copied,
     required this.opened,
+    required this.openedDirs,
+    required this.preferencesStore,
+    required this.startupRegistry,
     this.window,
     this.tray,
   });
@@ -21,6 +63,9 @@ class TestHarness {
   final FakeTailnetApi api;
   final List<String> copied;
   final List<String> opened;
+  final List<String> openedDirs;
+  final MemoryPreferencesStore preferencesStore;
+  final FakeStartupRegistry startupRegistry;
   final FakeWindowController? window;
   final FakeTrayController? tray;
 }
@@ -65,11 +110,15 @@ class FakeWindowController implements WindowController {
 }
 
 class FakeTrayController implements TrayController {
+  final List<TrayPresentation> presentations = [];
   final List<String> tooltips = [];
   bool destroyed = false;
 
   @override
-  Future<void> setToolTip(String toolTip) async => tooltips.add(toolTip);
+  Future<void> applyPresentation(TrayPresentation presentation) async {
+    presentations.add(presentation);
+    tooltips.add(presentation.tooltip);
+  }
 
   @override
   Future<void> destroy() async => destroyed = true;
@@ -84,12 +133,22 @@ Future<TestHarness> pumpTailnetApp(
   FakeTrayController? tray,
   Size size = const Size(1240, 900),
   bool settle = true,
+  AppPreferences initialPreferences = const AppPreferences(),
+  MemoryPreferencesStore? preferencesStore,
+  FakeStartupRegistry? startupRegistry,
+  Future<void> Function(String path)? directoryOpener,
+  Duration? pollInterval,
 }) async {
   final fakeApi = api ?? FakeTailnetApi();
+  final store = preferencesStore ?? MemoryPreferencesStore(initialPreferences);
+  final registry = startupRegistry ?? FakeStartupRegistry();
   final harness = TestHarness(
     api: fakeApi,
     copied: [],
     opened: [],
+    openedDirs: [],
+    preferencesStore: store,
+    startupRegistry: registry,
     window: window,
     tray: tray,
   );
@@ -117,7 +176,7 @@ Future<TestHarness> pumpTailnetApp(
             },
           );
         }),
-        pollIntervalProvider.overrideWithValue(null),
+        pollIntervalProvider.overrideWithValue(pollInterval),
         clipboardWriterProvider.overrideWithValue((text) async {
           harness.copied.add(text);
         }),
@@ -125,6 +184,18 @@ Future<TestHarness> pumpTailnetApp(
           harness.opened.add(uri.toString());
           return true;
         }),
+        directoryOpenerProvider.overrideWithValue(
+          directoryOpener ??
+              (path) async {
+                harness.openedDirs.add(path);
+              },
+        ),
+        preferencesStoreProvider.overrideWithValue(store),
+        initialPreferencesProvider.overrideWithValue(initialPreferences),
+        startupRegistryProvider.overrideWithValue(registry),
+        executablePathProvider.overrideWithValue(
+          r'C:\Program Files\tailnet\tailnet.exe',
+        ),
       ],
       child: TailnetApp(window: window, tray: tray),
     ),

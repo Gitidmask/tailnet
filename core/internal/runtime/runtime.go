@@ -34,8 +34,16 @@ var (
 )
 
 type ProxyStatus struct {
+	Listening bool     `json:"listening"`
+	Address   string   `json:"address"`
+	Protocols []string `json:"protocols"`
+	Error     string   `json:"error"`
+}
+
+type ForwardStatus struct {
+	Listen    string `json:"listen"`
+	Target    string `json:"target"`
 	Listening bool   `json:"listening"`
-	Address   string `json:"address"`
 	Error     string `json:"error"`
 }
 
@@ -43,6 +51,10 @@ type ProxyController interface {
 	Start(address string) error
 	Stop() error
 	Status(address string) ProxyStatus
+}
+
+type ForwardStatusProvider interface {
+	ForwardsStatus() []ForwardStatus
 }
 
 type LocalClient interface {
@@ -76,15 +88,21 @@ type Options struct {
 }
 
 type Peer struct {
-	Hostname  string   `json:"hostname"`
-	OS        string   `json:"os"`
-	Online    bool     `json:"online"`
-	Active    bool     `json:"active"`
-	Direct    bool     `json:"direct"`
-	PeerRelay string   `json:"peerRelay"`
-	Relay     string   `json:"relay"`
-	RelayName string   `json:"relayName"`
-	Addresses []string `json:"addresses"`
+	ID             string   `json:"id"`
+	Hostname       string   `json:"hostname"`
+	OS             string   `json:"os"`
+	Online         bool     `json:"online"`
+	Active         bool     `json:"active"`
+	Direct         bool     `json:"direct"`
+	PeerRelay      string   `json:"peerRelay"`
+	Relay          string   `json:"relay"`
+	RelayName      string   `json:"relayName"`
+	ExitNodeOption bool     `json:"exitNodeOption"`
+	ExitNode       bool     `json:"exitNode"`
+	RxBytes        int64    `json:"rxBytes"`
+	TxBytes        int64    `json:"txBytes"`
+	LastSeen       string   `json:"lastSeen"`
+	Addresses      []string `json:"addresses"`
 }
 
 type InterfaceStatus struct {
@@ -106,6 +124,8 @@ type Status struct {
 	Health         []string        `json:"health"`
 	Routes         []string        `json:"routes"`
 	Peers          []Peer          `json:"peers"`
+	ExitNode       string          `json:"exitNode"`
+	Forwards       []ForwardStatus `json:"forwards"`
 	Config         config.Config   `json:"config"`
 	Proxy          ProxyStatus     `json:"proxy"`
 	Interface      InterfaceStatus `json:"interface"`

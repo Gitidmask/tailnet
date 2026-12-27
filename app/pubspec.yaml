@@ -40,6 +40,7 @@ dependencies:
   path_provider: ^2.1.6
   prism_ui:
     path: plugins/prism_ui
+  screen_retriever: ^0.2.2
   tray_manager: ^0.5.3
   url_launcher: ^6.3.3
   window_manager: ^0.5.2
@@ -68,6 +69,10 @@ flutter:
 
   assets:
     - assets/tray_icon.ico
+    - assets/tray_unconfigured.ico
+    - assets/tray_needs_login.ico
+    - assets/tray_running.ico
+    - assets/tray_failed.ico
     - assets/app_icon.ico
     - assets/app_icon.png
 

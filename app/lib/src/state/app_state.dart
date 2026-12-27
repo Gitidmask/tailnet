@@ -16,6 +16,8 @@ class AppState {
     this.settings,
     this.interfaces = const [],
     this.statusError,
+    this.health,
+    this.healthError,
   });
 
   const AppState.starting() : this();
@@ -41,6 +43,8 @@ class AppState {
   final SettingsResponse? settings;
   final List<InterfaceInfo> interfaces;
   final String? statusError;
+  final CoreHealth? health;
+  final String? healthError;
 
   Config? get config => status?.config ?? settings?.config;
 
@@ -67,6 +71,8 @@ class AppState {
     Object? settings = _unset,
     List<InterfaceInfo>? interfaces,
     Object? statusError = _unset,
+    Object? health = _unset,
+    Object? healthError = _unset,
   }) {
     return AppState(
       phase: phase ?? this.phase,
@@ -87,6 +93,10 @@ class AppState {
       statusError: identical(statusError, _unset)
           ? this.statusError
           : statusError as String?,
+      health: identical(health, _unset) ? this.health : health as CoreHealth?,
+      healthError: identical(healthError, _unset)
+          ? this.healthError
+          : healthError as String?,
     );
   }
 }

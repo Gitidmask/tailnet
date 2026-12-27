@@ -64,7 +64,8 @@ jobs:
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path build | Out-Null
-          go build -trimpath -ldflags "-s -w -H=windowsgui" -o build/tailnet-core.exe ./cmd/tailnet-core
+          go build -trimpath -ldflags "-s -w" -o build/tailnet-core.exe ./cmd/tailnet-core
+          go build -trimpath -ldflags "-s -w -H=windowsgui" -o build/tailnet-core-launcher.exe ./cmd/tailnet-core-launcher
 
       - name: Install Flutter dependencies
         working-directory: app
@@ -86,14 +87,19 @@ jobs:
         shell: pwsh
         run: |
           $source = Join-Path $env:GITHUB_WORKSPACE 'core\build\tailnet-core.exe'
+          $launcher = Join-Path $env:GITHUB_WORKSPACE 'core\build\tailnet-core-launcher.exe'
           $releaseDir = Join-Path $env:GITHUB_WORKSPACE 'app\build\windows\x64\runner\Release'
           if (-not (Test-Path -LiteralPath $source -PathType Leaf)) {
             throw "Missing Go core build output: $source"
+          }
+          if (-not (Test-Path -LiteralPath $launcher -PathType Leaf)) {
+            throw "Missing Go core launcher build output: $launcher"
           }
           if (-not (Test-Path -LiteralPath $releaseDir -PathType Container)) {
             throw "Missing Flutter release directory: $releaseDir"
           }
           Copy-Item -LiteralPath $source -Destination (Join-Path $releaseDir 'tailnet-core.exe') -Force
+          Copy-Item -LiteralPath $launcher -Destination (Join-Path $releaseDir 'tailnet-core-launcher.exe') -Force
 
       - name: Ensure Inno Setup
         shell: pwsh

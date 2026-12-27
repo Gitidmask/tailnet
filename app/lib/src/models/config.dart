@@ -2,6 +2,95 @@ import 'package:flutter/foundation.dart';
 import 'package:tailnet/src/models/json_utils.dart';
 
 @immutable
+class ForwardRule {
+  const ForwardRule({this.listen = '', this.target = ''});
+
+  factory ForwardRule.fromJson(Map<String, Object?> json) {
+    return ForwardRule(
+      listen: stringValue(json['listen']),
+      target: stringValue(json['target']),
+    );
+  }
+
+  final String listen;
+  final String target;
+
+  Map<String, Object?> toJson() => {'listen': listen, 'target': target};
+
+  ForwardRule copyWith({String? listen, String? target}) {
+    return ForwardRule(
+      listen: listen ?? this.listen,
+      target: target ?? this.target,
+    );
+  }
+
+  @override
+  bool operator ==(Object other) {
+    return identical(this, other) ||
+        other is ForwardRule &&
+            other.listen == listen &&
+            other.target == target;
+  }
+
+  @override
+  int get hashCode => Object.hash(listen, target);
+}
+
+@immutable
+class ProxyAuthConfig {
+  const ProxyAuthConfig({
+    this.username = '',
+    this.password = '',
+    this.passwordFile = '',
+  });
+
+  factory ProxyAuthConfig.fromJson(Map<String, Object?> json) {
+    return ProxyAuthConfig(
+      username: stringValue(json['username']),
+      password: stringValue(json['password']),
+      passwordFile: stringValue(json['passwordFile']),
+    );
+  }
+
+  final String username;
+  final String password;
+  final String passwordFile;
+
+  bool get enabled =>
+      username.isNotEmpty || password.isNotEmpty || passwordFile.isNotEmpty;
+
+  Map<String, Object?> toJson() => {
+    'username': username,
+    'password': password,
+    'passwordFile': passwordFile,
+  };
+
+  ProxyAuthConfig copyWith({
+    String? username,
+    String? password,
+    String? passwordFile,
+  }) {
+    return ProxyAuthConfig(
+      username: username ?? this.username,
+      password: password ?? this.password,
+      passwordFile: passwordFile ?? this.passwordFile,
+    );
+  }
+
+  @override
+  bool operator ==(Object other) {
+    return identical(this, other) ||
+        other is ProxyAuthConfig &&
+            other.username == username &&
+            other.password == password &&
+            other.passwordFile == passwordFile;
+  }
+
+  @override
+  int get hashCode => Object.hash(username, password, passwordFile);
+}
+
+@immutable
 class Config {
   const Config({
     this.interfaceName = '',
@@ -15,6 +104,8 @@ class Config {
     this.exitNodeAllowLanAccess = true,
     this.ephemeral = false,
     this.allowPublic = false,
+    this.forwards = const [],
+    this.proxyAuth = const ProxyAuthConfig(),
   });
 
   factory Config.fromJson(Map<String, Object?> json) {
@@ -30,6 +121,11 @@ class Config {
       exitNodeAllowLanAccess: boolValue(json['exitNodeAllowLanAccess'], true),
       ephemeral: boolValue(json['ephemeral']),
       allowPublic: boolValue(json['allowPublic']),
+      forwards: [
+        for (final item in mapListValue(json['forwards']))
+          ForwardRule.fromJson(item),
+      ],
+      proxyAuth: ProxyAuthConfig.fromJson(mapValue(json['proxyAuth'])),
     );
   }
 
@@ -46,6 +142,8 @@ class Config {
   final bool exitNodeAllowLanAccess;
   final bool ephemeral;
   final bool allowPublic;
+  final List<ForwardRule> forwards;
+  final ProxyAuthConfig proxyAuth;
 
   Map<String, Object?> toJson() => {
     'interfaceName': interfaceName,
@@ -59,6 +157,8 @@ class Config {
     'exitNodeAllowLanAccess': exitNodeAllowLanAccess,
     'ephemeral': ephemeral,
     'allowPublic': allowPublic,
+    'forwards': [for (final rule in forwards) rule.toJson()],
+    'proxyAuth': proxyAuth.toJson(),
   };
 
   Config copyWith({
@@ -73,6 +173,8 @@ class Config {
     bool? exitNodeAllowLanAccess,
     bool? ephemeral,
     bool? allowPublic,
+    List<ForwardRule>? forwards,
+    ProxyAuthConfig? proxyAuth,
   }) {
     return Config(
       interfaceName: interfaceName ?? this.interfaceName,
@@ -87,6 +189,8 @@ class Config {
           exitNodeAllowLanAccess ?? this.exitNodeAllowLanAccess,
       ephemeral: ephemeral ?? this.ephemeral,
       allowPublic: allowPublic ?? this.allowPublic,
+      forwards: forwards ?? this.forwards,
+      proxyAuth: proxyAuth ?? this.proxyAuth,
     );
   }
 
@@ -104,7 +208,9 @@ class Config {
             other.exitNode == exitNode &&
             other.exitNodeAllowLanAccess == exitNodeAllowLanAccess &&
             other.ephemeral == ephemeral &&
-            other.allowPublic == allowPublic;
+            other.allowPublic == allowPublic &&
+            listEquals(other.forwards, forwards) &&
+            other.proxyAuth == proxyAuth;
   }
 
   @override
@@ -120,5 +226,7 @@ class Config {
     exitNodeAllowLanAccess,
     ephemeral,
     allowPublic,
+    Object.hashAll(forwards),
+    proxyAuth,
   );
 }

@@ -12,9 +12,11 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"runtime/debug"
 	"time"
 
 	"github.com/Gitidmask/tailnet/core/internal/config"
+	"github.com/Gitidmask/tailnet/core/internal/instance"
 	"github.com/Gitidmask/tailnet/core/internal/server"
 )
 
@@ -84,6 +86,9 @@ func run(args []string, stdout, stderr io.Writer) int {
 	if stderr == nil {
 		stderr = io.Discard
 	}
+	if len(args) > 0 && isControlCLICommand(args[0]) {
+		return runControlCLI(args[0], args[1:], stdout, stderr)
+	}
 	opts, err := parseFlags(args, stderr)
 	if err != nil {
 		return 2
@@ -95,7 +100,14 @@ func run(args []string, stdout, stderr io.Writer) int {
 	return 0
 }
 
-func runWithOptions(opts cliOptions, stdout, stderr io.Writer) error {
+func runWithOptions(opts cliOptions, stdout, stderr io.Writer) (retErr error) {
+	var secrets []string
+	defer func() {
+		if retErr != nil {
+			retErr = redactError(retErr, secrets)
+		}
+	}()
+
 	dataDir, err := config.ResolveDataDir(opts.DataDir)
 	if err != nil {
 		return err
@@ -109,6 +121,17 @@ func runWithOptions(opts cliOptions, stdout, stderr io.Writer) error {
 			return fmt.Errorf("resolve config path: %w", err)
 		}
 	}
+	cfg, loadErr := config.Load(configPath)
+	if loadErr != nil {
+		cfg = config.Default()
+	}
+	stateDir := config.StateDir(cfg, dataDir)
+	lock, err := instance.Acquire(stateDir)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = lock.Close() }()
+
 	logPath := opts.LogFile
 	if logPath == "" {
 		logPath = config.LogPath(dataDir)
@@ -118,21 +141,25 @@ func runWithOptions(opts cliOptions, stdout, stderr io.Writer) error {
 			return fmt.Errorf("resolve log path: %w", err)
 		}
 	}
-	if err := os.MkdirAll(filepath.Dir(logPath), 0o700); err != nil {
-		return fmt.Errorf("create log directory: %w", err)
-	}
-	logFile, err := os.OpenFile(logPath, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
+	token, err := resolveControlToken(opts.ControlToken, os.Getenv("TAILNET_CONTROL_TOKEN"))
 	if err != nil {
-		return fmt.Errorf("open log file %s: %w", logPath, err)
+		return err
+	}
+	secrets = append(secrets, token, cfg.AuthKey, cfg.ProxyAuth.Password)
+	if cfg.ProxyAuth.PasswordFile != "" {
+		if credentials, authErr := config.ResolveProxyAuth(cfg.ProxyAuth, filepath.Dir(configPath)); authErr == nil && credentials.Enabled {
+			secrets = append(secrets, credentials.Password)
+		}
+	}
+	logFile, err := openRotatingLog(logPath, maxLogBytes)
+	if err != nil {
+		return err
 	}
 	defer logFile.Close()
 
-	logger := log.New(io.MultiWriter(stderr, logFile), "", log.LstdFlags|log.Lmicroseconds)
-	token, err := resolveControlToken(opts.ControlToken, os.Getenv("TAILNET_CONTROL_TOKEN"))
-	if err != nil {
-		logger.Printf("tailnet-core: %v", err)
-		return err
-	}
+	logWriter := newRedactingWriter(io.MultiWriter(stderr, logFile), secrets...)
+	logger := log.New(logWriter, "", log.LstdFlags|log.Lmicroseconds)
+	applyDefaultMemoryLimit(os.LookupEnv, debug.SetMemoryLimit, logger.Printf)
 	app, err := server.New(server.Options{
 		DataDir:       dataDir,
 		ConfigPath:    configPath,
@@ -148,9 +175,19 @@ func runWithOptions(opts cliOptions, stdout, stderr io.Writer) error {
 		logger.Printf("tailnet-core: %v", err)
 		return err
 	}
-	cfg, _, _ := app.Settings()
 	controlAddr := app.ControlAddress()
-	proxyAddr := cfg.ListenAddr
+	sessionPath := controlSessionPath(dataDir)
+	if err := writeControlSession(sessionPath, controlAddr, token); err != nil {
+		_ = app.Shutdown(context.Background())
+		return err
+	}
+	defer func() {
+		if err := removeControlSession(sessionPath); err != nil {
+			logger.Printf("tailnet-core: %v", err)
+		}
+	}()
+	appCfg, _, _ := app.Settings()
+	proxyAddr := appCfg.ListenAddr
 	if err := config.ValidateListenAddr(proxyAddr); err != nil {
 		proxyAddr = config.DefaultListenAddr
 	}

@@ -17,6 +17,8 @@ class ApiException implements Exception {
 abstract class TailnetApi {
   Future<CoreStatus> fetchStatus();
 
+  Future<CoreHealth> fetchHealth();
+
   Future<List<InterfaceInfo>> fetchInterfaces();
 
   Future<SettingsResponse> fetchSettings();
@@ -172,6 +174,13 @@ class HttpTailnetApi implements TailnetApi {
   Future<CoreStatus> fetchStatus() async {
     return CoreStatus.fromJson(
       await _requestJson('GET', '/api/status', timeout: statusTimeout),
+    );
+  }
+
+  @override
+  Future<CoreHealth> fetchHealth() async {
+    return CoreHealth.fromJson(
+      await _requestJson('GET', '/api/health', timeout: statusTimeout),
     );
   }
 

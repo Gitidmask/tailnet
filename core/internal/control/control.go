@@ -11,6 +11,8 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
+	stdruntime "runtime"
+	"runtime/debug"
 	"strconv"
 	"strings"
 	"sync"
@@ -174,7 +176,7 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			h.writeError(w, http.StatusNotFound, "not found")
 			return
 		}
-		h.handleHealth(w)
+		h.handleHealth(w, r)
 	case "/api/interfaces":
 		if r.Method != http.MethodGet {
 			h.writeError(w, http.StatusNotFound, "not found")
@@ -254,11 +256,94 @@ func (h *handler) authorized(r *http.Request) bool {
 	return subtle.ConstantTimeCompare([]byte(parts[1]), []byte(h.token)) == 1
 }
 
-func (h *handler) handleHealth(w http.ResponseWriter) {
-	h.writeJSON(w, http.StatusOK, struct {
-		OK      bool   `json:"ok"`
-		Version string `json:"version"`
-	}{OK: true, Version: config.Version})
+type healthMemory struct {
+	AllocBytes     uint64 `json:"allocBytes"`
+	HeapAllocBytes uint64 `json:"heapAllocBytes"`
+	SysBytes       uint64 `json:"sysBytes"`
+	NumGC          uint32 `json:"numGC"`
+	LimitBytes     int64  `json:"limitBytes"`
+}
+
+type healthResponse struct {
+	OK                 bool         `json:"ok"`
+	Version            string       `json:"version"`
+	State              string       `json:"state"`
+	Online             bool         `json:"online"`
+	InterfaceAvailable bool         `json:"interfaceAvailable"`
+	ProxyListening     bool         `json:"proxyListening"`
+	Protocols          []string     `json:"protocols"`
+	ForwardsListening  int          `json:"forwardsListening"`
+	ForwardsTotal      int          `json:"forwardsTotal"`
+	Error              string       `json:"error"`
+	Memory             healthMemory `json:"memory"`
+}
+
+func (h *handler) handleHealth(w http.ResponseWriter, r *http.Request) {
+	var stats stdruntime.MemStats
+	stdruntime.ReadMemStats(&stats)
+	response := healthResponse{
+		Version:   config.Version,
+		State:     "unknown",
+		Protocols: config.ProxyProtocols(),
+		Memory: healthMemory{
+			AllocBytes:     stats.Alloc,
+			HeapAllocBytes: stats.HeapAlloc,
+			SysBytes:       stats.Sys,
+			NumGC:          stats.NumGC,
+			LimitBytes:     debug.SetMemoryLimit(-1),
+		},
+	}
+	status, err := h.service.Status(r.Context())
+	if err != nil {
+		cfg, _, _ := h.service.Settings()
+		response.Error = h.redactHealthError(err.Error(), cfg)
+		h.writeJSON(w, http.StatusOK, response)
+		return
+	}
+	if status == nil {
+		response.Error = "status unavailable"
+		h.writeJSON(w, http.StatusOK, response)
+		return
+	}
+	response.State = status.State
+	response.Online = status.Online
+	response.InterfaceAvailable = status.Interface.Available
+	response.ProxyListening = status.Proxy.Listening
+	if len(status.Proxy.Protocols) > 0 {
+		response.Protocols = append([]string(nil), status.Proxy.Protocols...)
+	}
+	response.ForwardsTotal = len(status.Forwards)
+	for _, forward := range status.Forwards {
+		if forward.Listening {
+			response.ForwardsListening++
+		}
+	}
+	response.Error = h.redactHealthError(
+		joinHealthErrors(status.Error, status.Proxy.Error, status.Interface.Error),
+		status.Config,
+	)
+	response.OK = status.State != runtime.StateFailed && response.Error == ""
+	h.writeJSON(w, http.StatusOK, response)
+}
+
+func joinHealthErrors(values ...string) string {
+	parts := make([]string, 0, len(values))
+	for _, value := range values {
+		value = strings.TrimSpace(value)
+		if value != "" {
+			parts = append(parts, value)
+		}
+	}
+	return strings.Join(parts, "; ")
+}
+
+func (h *handler) redactHealthError(message string, cfg config.Config) string {
+	for _, secret := range []string{h.token, cfg.AuthKey, cfg.ProxyAuth.Password} {
+		if secret != "" {
+			message = strings.ReplaceAll(message, secret, "[redacted]")
+		}
+	}
+	return message
 }
 
 func (h *handler) handleInterfaces(w http.ResponseWriter) {

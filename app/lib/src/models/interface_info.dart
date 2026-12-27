@@ -9,6 +9,7 @@ class InterfaceInfo {
     this.addresses = const [],
     this.up = false,
     this.loopback = false,
+    this.isDefault = false,
   });
 
   factory InterfaceInfo.fromJson(Map<String, Object?> json) {
@@ -18,6 +19,7 @@ class InterfaceInfo {
       addresses: stringListValue(json['addresses']),
       up: boolValue(json['up']),
       loopback: boolValue(json['loopback']),
+      isDefault: boolValue(json['default']),
     );
   }
 
@@ -26,6 +28,7 @@ class InterfaceInfo {
   final List<String> addresses;
   final bool up;
   final bool loopback;
+  final bool isDefault;
 
   bool get selectable => up && !loopback;
 

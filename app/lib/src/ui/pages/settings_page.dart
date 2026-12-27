@@ -1,12 +1,18 @@
+import 'dart:async';
+
+import 'package:flutter/foundation.dart' show listEquals;
 import 'package:flutter/widgets.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:path/path.dart' as p;
 import 'package:prism_ui/icons/icons.dart';
 import 'package:prism_ui/prism_ui.dart';
 import 'package:tailnet/src/models/models.dart';
+import 'package:tailnet/src/state/preferences_controller.dart';
+import 'package:tailnet/src/state/providers.dart';
 import 'package:tailnet/src/state/tailnet_controller.dart';
 import 'package:tailnet/src/ui/glyphs.dart';
 import 'package:tailnet/src/ui/widgets/common.dart';
+import 'package:tailnet/src/ui/widgets/option_picker.dart';
 
 class _Feedback {
   const _Feedback(this.message, this.level);
@@ -21,22 +27,18 @@ class _Feedback {
   final NoticeLevel level;
 }
 
-class _PickerOption {
-  const _PickerOption({
-    required this.value,
-    required this.title,
-    this.subtitle,
-    this.trailingLabel,
-    this.enabled = true,
-    this.key,
-  });
+class _ForwardDraft {
+  _ForwardDraft({String listen = '', String target = ''})
+    : listen = TextEditingController(text: listen),
+      target = TextEditingController(text: target);
 
-  final String value;
-  final String title;
-  final String? subtitle;
-  final String? trailingLabel;
-  final bool enabled;
-  final Key? key;
+  final TextEditingController listen;
+  final TextEditingController target;
+
+  void dispose() {
+    listen.dispose();
+    target.dispose();
+  }
 }
 
 class SettingsPage extends ConsumerStatefulWidget {
@@ -54,18 +56,29 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
   late TextEditingController _authKey;
   late TextEditingController _controlUrl;
   late TextEditingController _exitNode;
+  late TextEditingController _proxyUsername;
+  late TextEditingController _proxyPassword;
+  late TextEditingController _proxyPasswordFile;
   late bool _acceptRoutes;
   late bool _allowPublic;
   late bool _ephemeral;
   late bool _exitNodeAllowLanAccess;
+  late bool _proxyAuthEnabled;
+  late List<_ForwardDraft> _forwards;
+  List<String?> _forwardListenErrors = const [];
+  List<String?> _forwardTargetErrors = const [];
+  ProxyAuthValidation _proxyAuthValidation = const ProxyAuthValidation();
   bool _saving = false;
+  bool _refreshingSettings = false;
   bool _refreshingInterfaces = false;
   bool _obscureAuthKey = true;
+  bool _obscureProxyPassword = true;
   _Feedback? _feedback;
   String? _listenError;
   String? _controlUrlError;
   String? _hostnameError;
   String? _exitNodeError;
+  final Set<String> _busyActions = {};
 
   @override
   void initState() {
@@ -80,10 +93,19 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
     _authKey = TextEditingController(text: config.authKey);
     _controlUrl = TextEditingController(text: config.controlUrl);
     _exitNode = TextEditingController(text: config.exitNode);
+    _proxyUsername = TextEditingController(text: config.proxyAuth.username);
+    _proxyPassword = TextEditingController(text: config.proxyAuth.password);
+    _proxyPasswordFile = TextEditingController(
+      text: config.proxyAuth.passwordFile,
+    );
     _acceptRoutes = config.acceptRoutes;
     _allowPublic = config.allowPublic;
     _ephemeral = config.ephemeral;
     _exitNodeAllowLanAccess = config.exitNodeAllowLanAccess;
+    _proxyAuthEnabled = config.proxyAuth.enabled;
+    _forwards = _makeForwardDrafts(config.forwards);
+    _forwardListenErrors = List<String?>.filled(_forwards.length, null);
+    _forwardTargetErrors = List<String?>.filled(_forwards.length, null);
   }
 
   @override
@@ -93,7 +115,73 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
     _authKey.dispose();
     _controlUrl.dispose();
     _exitNode.dispose();
+    _proxyUsername.dispose();
+    _proxyPassword.dispose();
+    _proxyPasswordFile.dispose();
+    for (final draft in _forwards) {
+      draft.dispose();
+    }
     super.dispose();
+  }
+
+  static List<_ForwardDraft> _makeForwardDrafts(List<ForwardRule> rules) {
+    return [
+      for (final rule in rules)
+        _ForwardDraft(listen: rule.listen, target: rule.target),
+    ];
+  }
+
+  void _syncFromConfig(Config config) {
+    final oldForwards = _forwards;
+    _snapshot = config;
+    _interfaceName = config.interfaceName.trim();
+    _listenAddr.text = config.listenAddr;
+    _hostname.text = config.hostname;
+    _authKey.text = config.authKey;
+    _controlUrl.text = config.controlUrl;
+    _exitNode.text = config.exitNode;
+    _proxyUsername.text = config.proxyAuth.username;
+    _proxyPassword.text = config.proxyAuth.password;
+    _proxyPasswordFile.text = config.proxyAuth.passwordFile;
+    _acceptRoutes = config.acceptRoutes;
+    _allowPublic = config.allowPublic;
+    _ephemeral = config.ephemeral;
+    _exitNodeAllowLanAccess = config.exitNodeAllowLanAccess;
+    _proxyAuthEnabled = config.proxyAuth.enabled;
+    _forwards = _makeForwardDrafts(config.forwards);
+    _forwardListenErrors = List<String?>.filled(_forwards.length, null);
+    _forwardTargetErrors = List<String?>.filled(_forwards.length, null);
+    _proxyAuthValidation = const ProxyAuthValidation();
+    _listenError = null;
+    _controlUrlError = null;
+    _hostnameError = null;
+    _exitNodeError = null;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      for (final draft in oldForwards) {
+        draft.dispose();
+      }
+    });
+  }
+
+  List<ForwardRule> get _draftForwards {
+    return [
+      for (final draft in _forwards)
+        ForwardRule(
+          listen: draft.listen.text.trim(),
+          target: draft.target.text.trim(),
+        ),
+    ];
+  }
+
+  ProxyAuthConfig get _draftProxyAuth {
+    if (!_proxyAuthEnabled) {
+      return const ProxyAuthConfig();
+    }
+    return ProxyAuthConfig(
+      username: _proxyUsername.text.trim(),
+      password: _proxyPassword.text,
+      passwordFile: _proxyPasswordFile.text.trim(),
+    );
   }
 
   Map<String, Object?> _buildPatch() {
@@ -134,6 +222,14 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
     if (_exitNodeAllowLanAccess != _snapshot.exitNodeAllowLanAccess) {
       patch['exitNodeAllowLanAccess'] = _exitNodeAllowLanAccess;
     }
+    final forwards = _draftForwards;
+    if (!listEquals(forwards, _snapshot.forwards)) {
+      patch['forwards'] = [for (final rule in forwards) rule.toJson()];
+    }
+    final proxyAuth = _draftProxyAuth;
+    if (proxyAuth != _snapshot.proxyAuth) {
+      patch['proxyAuth'] = proxyAuth.toJson();
+    }
     return patch;
   }
 
@@ -142,22 +238,55 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
       return;
     }
     setState(() {
-      _interfaceName = _snapshot.interfaceName.trim();
-      _listenAddr.text = _snapshot.listenAddr;
-      _hostname.text = _snapshot.hostname;
-      _authKey.text = _snapshot.authKey;
-      _controlUrl.text = _snapshot.controlUrl;
-      _exitNode.text = _snapshot.exitNode;
-      _acceptRoutes = _snapshot.acceptRoutes;
-      _allowPublic = _snapshot.allowPublic;
-      _ephemeral = _snapshot.ephemeral;
-      _exitNodeAllowLanAccess = _snapshot.exitNodeAllowLanAccess;
-      _listenError = null;
-      _controlUrlError = null;
-      _hostnameError = null;
-      _exitNodeError = null;
+      _syncFromConfig(_snapshot);
       _feedback = null;
     });
+  }
+
+  bool _validateForwards() {
+    final listenErrors = List<String?>.filled(_forwards.length, null);
+    final targetErrors = List<String?>.filled(_forwards.length, null);
+    var valid = true;
+    final listenAddr = _listenAddr.text.trim();
+    for (var index = 0; index < _forwards.length; index++) {
+      final draft = _forwards[index];
+      final others = <String>[
+        for (var other = 0; other < _forwards.length; other++)
+          if (other != index && _forwards[other].listen.text.trim().isNotEmpty)
+            _forwards[other].listen.text.trim(),
+      ];
+      final listenError = validateForwardListen(
+        draft.listen.text,
+        listenAddr: listenAddr,
+        otherListens: others,
+      );
+      final targetError = validateForwardTarget(draft.target.text);
+      listenErrors[index] = listenError;
+      targetErrors[index] = targetError;
+      if (listenError != null || targetError != null) {
+        valid = false;
+      }
+    }
+    final countError = validateForwardCount(_forwards.length);
+    if (countError != null) {
+      valid = false;
+    }
+    setState(() {
+      _forwardListenErrors = listenErrors;
+      _forwardTargetErrors = targetErrors;
+    });
+    return valid;
+  }
+
+  bool _validateProxyAuth() {
+    final validation = validateProxyAuthForm(
+      enabled: _proxyAuthEnabled,
+      username: _proxyUsername.text,
+      password: _proxyPassword.text,
+      passwordFile: _proxyPasswordFile.text,
+    );
+    setState(() => _proxyAuthValidation = validation);
+    return validation.isValid;
   }
 
   Future<void> _save() async {
@@ -174,10 +303,14 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
       _hostnameError = hostnameError;
       _exitNodeError = exitNodeError;
     });
+    final forwardsValid = _validateForwards();
+    final proxyAuthValid = _validateProxyAuth();
     if (listenError != null ||
         controlUrlError != null ||
         hostnameError != null ||
-        exitNodeError != null) {
+        exitNodeError != null ||
+        !forwardsValid ||
+        !proxyAuthValid) {
       setState(() => _feedback = const _Feedback.error('请先修正表单中的错误'));
       return;
     }
@@ -198,17 +331,7 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
       final state = ref.read(tailnetControllerProvider);
       final saved = state.status?.config ?? state.settings?.config ?? _snapshot;
       setState(() {
-        _snapshot = saved;
-        _interfaceName = saved.interfaceName.trim();
-        _listenAddr.text = saved.listenAddr;
-        _hostname.text = saved.hostname;
-        _authKey.text = saved.authKey;
-        _controlUrl.text = saved.controlUrl;
-        _exitNode.text = saved.exitNode;
-        _acceptRoutes = saved.acceptRoutes;
-        _allowPublic = saved.allowPublic;
-        _ephemeral = saved.ephemeral;
-        _exitNodeAllowLanAccess = saved.exitNodeAllowLanAccess;
+        _syncFromConfig(saved);
         _feedback = const _Feedback.success('设置已保存');
       });
     } catch (error) {
@@ -219,6 +342,42 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
     } finally {
       if (mounted) {
         setState(() => _saving = false);
+      }
+    }
+  }
+
+  Future<void> _refreshSettings() async {
+    if (_saving ||
+        _refreshingSettings ||
+        _refreshingInterfaces ||
+        _busyActions.isNotEmpty) {
+      return;
+    }
+    setState(() {
+      _refreshingSettings = true;
+      _feedback = null;
+    });
+    try {
+      await ref.read(tailnetControllerProvider.notifier).refreshSettings();
+      if (!mounted) {
+        return;
+      }
+      final latest = ref.read(tailnetControllerProvider).settings?.config;
+      if (latest != null) {
+        setState(() {
+          _syncFromConfig(latest);
+          _feedback = const _Feedback.success('已重新加载设置');
+        });
+      }
+    } catch (error) {
+      if (mounted) {
+        setState(
+          () => _feedback = _Feedback.error('重新加载失败：${errorTextOf(error)}'),
+        );
+      }
+    } finally {
+      if (mounted) {
+        setState(() => _refreshingSettings = false);
       }
     }
   }
@@ -255,31 +414,31 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
     }
     final state = ref.read(tailnetControllerProvider);
     final interfaces = state.interfaces;
-    final options = <_PickerOption>[
+    final options = <PickerOption>[
       for (final info in interfaces)
-        _PickerOption(
+        PickerOption(
           value: info.name,
           title: info.name,
           subtitle: info.addresses.isEmpty ? null : info.addresses.join(', '),
-          trailingLabel: info.loopback ? '回环' : (info.up ? null : '未启用'),
+          trailingLabel: info.isDefault
+              ? '默认'
+              : (info.loopback ? '回环' : (info.up ? null : '未启用')),
           enabled: info.selectable || info.name == _interfaceName,
           key: Key('interface-option-${info.name}'),
         ),
-      const _PickerOption(
+      const PickerOption(
         value: '',
         title: '不绑定网卡',
         subtitle: '仅启动控制 API（未配置状态）',
         key: Key('interface-option-none'),
       ),
     ];
-    final selected = await showFloatingDialog<String>(
+    final selected = await showOptionPickerDialog(
       context: context,
-      child: _OptionPickerDialog(
-        title: '选择网卡',
-        subtitle: '选择一个已启用且非回环的网络接口，tailnet 会通过它建立连接。',
-        selectedValue: _interfaceName,
-        options: options,
-      ),
+      title: '选择网卡',
+      subtitle: '选择一个已启用且非回环的网络接口，tailnet 会通过它建立连接。',
+      selectedValue: _interfaceName,
+      options: options,
     );
     if (selected == null || !mounted) {
       return;
@@ -295,36 +454,33 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
       return;
     }
     final peers = ref.read(tailnetControllerProvider).status?.peers ?? const [];
-    final options = <_PickerOption>[
-      const _PickerOption(
+    final options = <PickerOption>[
+      const PickerOption(
         value: '',
         title: '不使用出口节点',
         subtitle: '公网流量不经过其他设备',
         key: Key('exit-option-none'),
       ),
-      const _PickerOption(
-        value: 'auto:any',
-        title: 'auto:any',
-        subtitle: '自动选择任意可用的出口节点',
-        key: Key('exit-option-auto-any'),
-      ),
       for (final peer in peers)
-        if (peer.online && peer.hostname.trim().isNotEmpty)
-          _PickerOption(
-            value: peer.hostname.trim(),
-            title: peer.hostname.trim(),
-            subtitle: peer.addresses.join(', '),
-            key: Key('exit-option-${peer.hostname.trim()}'),
-          ),
+        if (peer.exitNodeOption)
+          if (_peerSelectorValue(peer).isNotEmpty)
+            PickerOption(
+              value: _peerSelectorValue(peer),
+              title: _peerSelectorValue(peer),
+              subtitle: _exitNodeOptionSubtitle(peer),
+              trailingLabel: peer.online ? '在线' : '离线',
+              key: Key('exit-option-${_peerSelectorValue(peer)}'),
+              selectedKey: Key(
+                'exit-option-selected-${_peerSelectorValue(peer)}',
+              ),
+            ),
     ];
-    final selected = await showFloatingDialog<String>(
+    final selected = await showOptionPickerDialog(
       context: context,
-      child: _OptionPickerDialog(
-        title: '选择出口节点',
-        subtitle: '也可在文本框中手动填写设备名、IP 或 auto:any。',
-        selectedValue: _exitNode.text.trim(),
-        options: options,
-      ),
+      title: '选择出口节点',
+      subtitle: '仅列出允许作为出口节点的设备；也可手动填写设备名、IP 或 auto:<expr>。',
+      selectedValue: _exitNode.text.trim(),
+      options: options,
     );
     if (selected == null || !mounted) {
       return;
@@ -336,9 +492,163 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
     });
   }
 
+  static String _peerSelectorValue(Peer peer) {
+    final hostname = peer.hostname.trim();
+    if (hostname.isNotEmpty) {
+      return hostname;
+    }
+    return peer.primaryAddress ?? peer.id.trim();
+  }
+
+  static String _exitNodeOptionSubtitle(Peer peer) {
+    final parts = <String>[
+      if (!peer.online) '离线',
+      if (peer.addresses.isNotEmpty) peer.addresses.join(', '),
+    ];
+    return parts.isEmpty ? '允许作为出口节点' : parts.join(' · ');
+  }
+
+  InterfaceInfo? _findDefaultInterface(List<InterfaceInfo> interfaces) {
+    for (final info in interfaces) {
+      if (info.isDefault && info.selectable) {
+        return info;
+      }
+    }
+    return null;
+  }
+
+  void _useDefaultInterface() {
+    if (_saving) {
+      return;
+    }
+    final interfaces = ref.read(tailnetControllerProvider).interfaces;
+    final defaultInfo = _findDefaultInterface(interfaces);
+    if (defaultInfo == null) {
+      setState(() => _feedback = const _Feedback.error('未找到当前默认网卡，请先刷新网卡列表'));
+      return;
+    }
+    setState(() {
+      _interfaceName = defaultInfo.name;
+      _feedback = _Feedback.info('已选择默认网卡 ${defaultInfo.name}，保存后生效');
+    });
+  }
+
+  void _addForward() {
+    if (_saving) {
+      return;
+    }
+    if (_forwards.length >= maxForwardRules) {
+      setState(
+        () => _feedback = _Feedback.error('最多配置 $maxForwardRules 条端口转发'),
+      );
+      return;
+    }
+    setState(() {
+      _forwards.add(_ForwardDraft());
+      _forwardListenErrors = [..._forwardListenErrors, null];
+      _forwardTargetErrors = [..._forwardTargetErrors, null];
+      _feedback = null;
+    });
+  }
+
+  void _removeForward(int index) {
+    if (_saving || index < 0 || index >= _forwards.length) {
+      return;
+    }
+    final removed = _forwards[index];
+    setState(() {
+      _forwards.removeAt(index);
+      _forwardListenErrors = [..._forwardListenErrors]..removeAt(index);
+      _forwardTargetErrors = [..._forwardTargetErrors]..removeAt(index);
+      _feedback = null;
+    });
+    WidgetsBinding.instance.addPostFrameCallback((_) => removed.dispose());
+  }
+
+  Future<void> _runPreferenceAction(
+    String key,
+    Future<void> Function() action,
+    String successMessage,
+  ) async {
+    if (_busyActions.contains(key) || _saving) {
+      return;
+    }
+    setState(() {
+      _busyActions.add(key);
+      _feedback = null;
+    });
+    try {
+      await action();
+      if (mounted) {
+        setState(() => _feedback = _Feedback.success(successMessage));
+      }
+    } catch (error) {
+      if (mounted) {
+        setState(() => _feedback = _Feedback.error(errorTextOf(error)));
+      }
+    } finally {
+      if (mounted) {
+        setState(() => _busyActions.remove(key));
+      }
+    }
+  }
+
+  Future<void> _toggleLaunchAtLogin(bool value) {
+    return _runPreferenceAction(
+      'launch-at-login',
+      () => ref.read(preferencesProvider.notifier).setLaunchAtLogin(value),
+      value ? '已开启开机自启' : '已关闭开机自启',
+    );
+  }
+
+  Future<void> _toggleStartMinimized(bool value) {
+    return _runPreferenceAction(
+      'start-minimized',
+      () => ref.read(preferencesProvider.notifier).setStartMinimized(value),
+      value ? '已开启启动最小化到托盘（下次启动生效）' : '已关闭启动最小化到托盘',
+    );
+  }
+
+  Future<void> _toggleAutoOpenAuthUrl(bool value) {
+    return _runPreferenceAction(
+      'auto-open-auth',
+      () => ref.read(preferencesProvider.notifier).setAutoOpenAuthUrl(value),
+      value ? '已开启自动打开登录链接' : '已关闭自动打开登录链接',
+    );
+  }
+
+  Future<void> _openDirectory(String key, String path, String label) async {
+    if (path.trim().isEmpty) {
+      setState(() => _feedback = _Feedback.error('$label路径为空'));
+      return;
+    }
+    await _runPreferenceAction(
+      key,
+      () => ref.read(directoryOpenerProvider)(path),
+      '已打开$label',
+    );
+  }
+
+  ForwardStatus? _forwardStatusFor(int index, List<ForwardRule> draftRules) {
+    final status = ref.read(tailnetControllerProvider).status;
+    if (status == null ||
+        index < 0 ||
+        index >= draftRules.length ||
+        index >= status.forwards.length) {
+      return null;
+    }
+    final item = status.forwards[index];
+    final rule = draftRules[index];
+    if (item.listen == rule.listen && item.target == rule.target) {
+      return item;
+    }
+    return null;
+  }
+
   @override
   Widget build(BuildContext context) {
     final state = ref.watch(tailnetControllerProvider);
+    final preferences = ref.watch(preferencesProvider);
     final status = state.status;
     final settings = state.settings;
     final scheme = context.colorScheme;
@@ -351,6 +661,9 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
     final effectiveStateDir = configuredStateDir.isNotEmpty
         ? configuredStateDir
         : (dataDir.isEmpty ? '—' : p.join(dataDir, 'state'));
+    final configDir = configPath.trim().isNotEmpty
+        ? p.dirname(configPath)
+        : dataDir;
     InterfaceInfo? selectedInterface;
     for (final info in state.interfaces) {
       if (info.name == _interfaceName) {
@@ -358,6 +671,7 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
         break;
       }
     }
+    final defaultInterface = _findDefaultInterface(state.interfaces);
     final interfaceSummary = _interfaceName.isEmpty
         ? '未选择网卡（仅控制 API）'
         : selectedInterface == null || selectedInterface.addresses.isEmpty
@@ -366,6 +680,12 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
     final onlinePeers = (status?.peers ?? const <Peer>[])
         .where((peer) => peer.online && peer.hostname.trim().isNotEmpty)
         .toList(growable: false);
+    final draftRules = _draftForwards;
+    final launchingBusy = _busyActions.contains('launch-at-login');
+    final minimizedBusy = _busyActions.contains('start-minimized');
+    final autoOpenBusy = _busyActions.contains('auto-open-auth');
+    final logsBusy = _busyActions.contains('open-logs');
+    final configBusy = _busyActions.contains('open-config');
 
     return SingleChildScrollView(
       key: const Key('settings-page'),
@@ -375,53 +695,18 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
         children: [
           PageHeader(
             title: '设置',
-            subtitle: '网卡绑定、节点与配置持久化',
-            trailing: ActionIconButton(
-              key: const Key('settings-refresh'),
-              glyph: AppGlyphs.refresh,
-              tooltip: '重新加载设置',
-              onPressed: () async {
-                if (_saving || _refreshingInterfaces) {
-                  return;
-                }
-                try {
-                  await ref
-                      .read(tailnetControllerProvider.notifier)
-                      .refreshSettings();
-                  if (!mounted) {
-                    return;
-                  }
-                  final latest = ref
-                      .read(tailnetControllerProvider)
-                      .settings
-                      ?.config;
-                  if (latest != null) {
-                    setState(() {
-                      _snapshot = latest;
-                      _interfaceName = latest.interfaceName.trim();
-                      _listenAddr.text = latest.listenAddr;
-                      _hostname.text = latest.hostname;
-                      _authKey.text = latest.authKey;
-                      _controlUrl.text = latest.controlUrl;
-                      _exitNode.text = latest.exitNode;
-                      _acceptRoutes = latest.acceptRoutes;
-                      _allowPublic = latest.allowPublic;
-                      _ephemeral = latest.ephemeral;
-                      _exitNodeAllowLanAccess = latest.exitNodeAllowLanAccess;
-                      _feedback = const _Feedback.success('已重新加载设置');
-                    });
-                  }
-                } catch (error) {
-                  if (mounted) {
-                    setState(
-                      () => _feedback = _Feedback.error(
-                        '重新加载失败：${errorTextOf(error)}',
-                      ),
-                    );
-                  }
-                }
-              },
-            ),
+            subtitle: '网卡绑定、节点、端口转发与桌面体验',
+            trailing: _refreshingSettings
+                ? Padding(
+                    padding: const EdgeInsets.all(7),
+                    child: ActivityIndicator(size: 18, color: scheme.primary),
+                  )
+                : ActionIconButton(
+                    key: const Key('settings-refresh'),
+                    glyph: AppGlyphs.refresh,
+                    tooltip: '重新加载设置',
+                    onPressed: () => unawaited(_refreshSettings()),
+                  ),
           ),
           if (_interfaceName.trim().isEmpty)
             Padding(
@@ -452,6 +737,8 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
                 subtitle: Text(
                   interfaceSummary,
                   key: const Key('settings-interface-value'),
+                  maxLines: 2,
+                  overflow: TextOverflow.ellipsis,
                 ),
                 trailing: Row(
                   mainAxisSize: MainAxisSize.min,
@@ -479,6 +766,34 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
                     ),
                   ],
                 ),
+                child: Wrap(
+                  spacing: 8,
+                  runSpacing: 8,
+                  children: [
+                    Builder(
+                      builder: (context) {
+                        final canUseDefault =
+                            defaultInterface != null && !_saving;
+                        return IgnorePointer(
+                          ignoring: !canUseDefault,
+                          child: Opacity(
+                            opacity: canUseDefault ? 1 : 0.5,
+                            child: OutlinedButton.icon(
+                              key: const Key('interface-use-default'),
+                              onPressed: _useDefaultInterface,
+                              icon: GlyphIcon(
+                                AppGlyphs.check,
+                                size: 16,
+                                color: scheme.primary,
+                              ),
+                              label: const Text('使用当前默认网卡'),
+                            ),
+                          ),
+                        );
+                      },
+                    ),
+                  ],
+                ),
               ),
               _FormRow(
                 leading: GlyphIcon(
@@ -486,7 +801,7 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
                   color: scheme.onSurfaceVariant,
                 ),
                 title: const Text('监听地址'),
-                subtitle: const Text('本地 HTTP/CONNECT 代理地址，仅支持回环地址'),
+                subtitle: const Text('本地 HTTP/CONNECT/SOCKS5 代理地址，仅支持回环地址'),
                 child: TextField(
                   key: const Key('listen-addr-field'),
                   controller: _listenAddr,
@@ -541,7 +856,9 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
                   color: scheme.onSurfaceVariant,
                 ),
                 title: const Text('出口节点'),
-                subtitle: const Text('可填写设备名、IP 或 auto:any（自动选择）'),
+                subtitle: const Text(
+                  '仅列出允许作为出口节点的设备；可手动填写设备名、IP 或 auto:<expr>',
+                ),
                 trailing: TextButton(
                   key: const Key('exit-node-picker'),
                   onPressed: _pickExitNode,
@@ -552,7 +869,7 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
                   controller: _exitNode,
                   enabled: !_saving,
                   decoration: InputDecoration(
-                    hintText: '留空不使用，或填写 auto:any',
+                    hintText: '留空不使用，或手动输入 auto:any',
                     errorText: _exitNodeError,
                   ),
                   onChanged: (_) {
@@ -580,6 +897,242 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
               ),
             ],
             footer: 'Tailscale 控制面与节点流量使用所选网卡；不创建系统 TUN 网卡。',
+          ),
+          _section(
+            context,
+            title: 'TCP 端口转发',
+            rows: [
+              Padding(
+                padding: const EdgeInsets.fromLTRB(16, 12, 16, 12),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Row(
+                      children: [
+                        Expanded(
+                          child: Text(
+                            '${_forwards.length}/$maxForwardRules 条规则',
+                            key: const Key('forward-count'),
+                            style: AppTextStyle.footnote
+                                .of(context, emphasized: true)
+                                .copyWith(color: scheme.onSurfaceVariant),
+                          ),
+                        ),
+                        Builder(
+                          builder: (context) {
+                            final canAdd =
+                                !_saving && _forwards.length < maxForwardRules;
+                            return IgnorePointer(
+                              ignoring: !canAdd,
+                              child: Opacity(
+                                opacity: canAdd ? 1 : 0.5,
+                                child: OutlinedButton.icon(
+                                  key: const Key('forward-add'),
+                                  onPressed: _addForward,
+                                  icon: GlyphIcon(
+                                    AppGlyphs.check,
+                                    size: 16,
+                                    color: scheme.primary,
+                                  ),
+                                  label: const Text('添加转发'),
+                                ),
+                              ),
+                            );
+                          },
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 8),
+                    ConstrainedBox(
+                      constraints: const BoxConstraints(maxHeight: 340),
+                      child: SingleChildScrollView(
+                        key: const Key('forward-list-scroll'),
+                        child: _forwards.isEmpty
+                            ? Padding(
+                                padding: const EdgeInsets.symmetric(
+                                  vertical: 18,
+                                ),
+                                child: Text(
+                                  '尚未配置端口转发。添加规则后，保存设置立即生效。',
+                                  key: const Key('forward-empty'),
+                                  style: AppTextStyle.footnote
+                                      .of(context)
+                                      .copyWith(color: scheme.onSurfaceVariant),
+                                ),
+                              )
+                            : Column(
+                                crossAxisAlignment: CrossAxisAlignment.stretch,
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  for (
+                                    var index = 0;
+                                    index < _forwards.length;
+                                    index++
+                                  )
+                                    _buildForwardRow(
+                                      context,
+                                      index,
+                                      draftRules,
+                                    ),
+                                ],
+                              ),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ],
+            footer: '监听地址必须是回环地址且不能重复；目标按 host:port 填写（如 db.tailnet:5432），不包含协议、路径或用户信息。',
+          ),
+          _section(
+            context,
+            title: '代理认证',
+            rows: [
+              _FormRow(
+                leading: GlyphIcon(
+                  AppGlyphs.lockOpen,
+                  color: scheme.onSurfaceVariant,
+                ),
+                title: const Text('启用代理认证'),
+                subtitle: const Text('主代理同时支持 HTTP Basic 与 SOCKS5 RFC 1929 认证'),
+                trailing: Switch(
+                  key: const Key('proxy-auth-switch'),
+                  value: _proxyAuthEnabled,
+                  onChanged: _saving
+                      ? null
+                      : (value) => setState(() {
+                          _proxyAuthEnabled = value;
+                          _proxyAuthValidation = const ProxyAuthValidation();
+                        }),
+                ),
+              ),
+              Padding(
+                padding: const EdgeInsets.fromLTRB(16, 0, 16, 12),
+                child: NoticeBanner(
+                  key: const Key('proxy-auth-hint'),
+                  level: NoticeLevel.info,
+                  glyph: AppGlyphs.info,
+                  message: '代理仅监听回环地址；启用认证可防止本机其他用户或进程未经授权使用端口。凭据只保存在本机 config.json，不会写入日志。',
+                ),
+              ),
+              if (_proxyAuthEnabled) ...[
+                _FormRow(
+                  leading: GlyphIcon(
+                    AppGlyphs.account,
+                    color: scheme.onSurfaceVariant,
+                  ),
+                  title: const Text('用户名'),
+                  subtitle: const Text('启用认证时必填，最多 255 字节'),
+                  child: TextField(
+                    key: const Key('proxy-auth-username'),
+                    controller: _proxyUsername,
+                    enabled: !_saving,
+                    decoration: InputDecoration(
+                      hintText: '例如 tailnet',
+                      errorText: _proxyAuthValidation.usernameError,
+                    ),
+                    onChanged: (_) {
+                      if (_proxyAuthValidation.usernameError != null) {
+                        setState(() {
+                          _proxyAuthValidation = ProxyAuthValidation(
+                            passwordError: _proxyAuthValidation.passwordError,
+                            passwordFileError:
+                                _proxyAuthValidation.passwordFileError,
+                            generalError: _proxyAuthValidation.generalError,
+                          );
+                        });
+                      }
+                    },
+                  ),
+                ),
+                _FormRow(
+                  leading: GlyphIcon(
+                    AppGlyphs.key,
+                    color: scheme.onSurfaceVariant,
+                  ),
+                  title: const Text('密码'),
+                  subtitle: const Text('与密码文件二选一，最多 255 字节'),
+                  child: TextField(
+                    key: const Key('proxy-auth-password'),
+                    controller: _proxyPassword,
+                    enabled: !_saving,
+                    obscureText: _obscureProxyPassword,
+                    decoration: InputDecoration(
+                      hintText: '代理密码',
+                      errorText: _proxyAuthValidation.passwordError,
+                      suffix: Padding(
+                        padding: const EdgeInsets.only(right: 4),
+                        child: ActionIconButton(
+                          key: const Key('proxy-auth-visible'),
+                          glyph: _obscureProxyPassword
+                              ? AppGlyphs.eye
+                              : AppGlyphs.eyeOff,
+                          tooltip: _obscureProxyPassword ? '显示密码' : '隐藏密码',
+                          filled: false,
+                          onPressed: () => setState(
+                            () =>
+                                _obscureProxyPassword = !_obscureProxyPassword,
+                          ),
+                        ),
+                      ),
+                    ),
+                    onChanged: (_) {
+                      if (_proxyAuthValidation.passwordError != null ||
+                          _proxyAuthValidation.generalError != null) {
+                        setState(() {
+                          _proxyAuthValidation = ProxyAuthValidation(
+                            usernameError: _proxyAuthValidation.usernameError,
+                            passwordFileError:
+                                _proxyAuthValidation.passwordFileError,
+                          );
+                        });
+                      }
+                    },
+                  ),
+                ),
+                _FormRow(
+                  leading: GlyphIcon(
+                    AppGlyphs.dns,
+                    color: scheme.onSurfaceVariant,
+                  ),
+                  title: const Text('密码文件'),
+                  subtitle: const Text(
+                    '可选。绝对路径，或相对于 config.json 所在目录；文件最多 4096 字节',
+                  ),
+                  child: TextField(
+                    key: const Key('proxy-auth-password-file'),
+                    controller: _proxyPasswordFile,
+                    enabled: !_saving,
+                    decoration: InputDecoration(
+                      hintText: r'例如 C:\tailnet\proxy-password.txt',
+                      errorText: _proxyAuthValidation.passwordFileError,
+                    ),
+                    onChanged: (_) {
+                      if (_proxyAuthValidation.passwordFileError != null ||
+                          _proxyAuthValidation.generalError != null) {
+                        setState(() {
+                          _proxyAuthValidation = ProxyAuthValidation(
+                            usernameError: _proxyAuthValidation.usernameError,
+                            passwordError: _proxyAuthValidation.passwordError,
+                          );
+                        });
+                      }
+                    },
+                  ),
+                ),
+                if (_proxyAuthValidation.generalError != null)
+                  Padding(
+                    padding: const EdgeInsets.fromLTRB(16, 0, 16, 12),
+                    child: NoticeBanner(
+                      key: const Key('proxy-auth-error'),
+                      level: NoticeLevel.error,
+                      message: _proxyAuthValidation.generalError!,
+                    ),
+                  ),
+              ],
+            ],
+            footer: '关闭代理认证时保存会清空用户名、密码与密码文件路径；凭据不会写入日志。',
           ),
           _section(
             context,
@@ -680,7 +1233,98 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
           ),
           _section(
             context,
-            title: '状态目录',
+            title: '桌面体验',
+            rows: [
+              _FormRow(
+                leading: GlyphIcon(
+                  AppGlyphs.clock,
+                  color: scheme.onSurfaceVariant,
+                ),
+                title: const Text('开机自启'),
+                subtitle: const Text('登录 Windows 时自动启动 tailnet（写入 HKCU Run）'),
+                trailing: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    if (launchingBusy)
+                      Padding(
+                        padding: const EdgeInsets.symmetric(horizontal: 6),
+                        child: ActivityIndicator(
+                          size: 16,
+                          color: scheme.primary,
+                        ),
+                      ),
+                    Switch(
+                      key: const Key('launch-at-login-switch'),
+                      value: preferences.launchAtLogin,
+                      onChanged: _saving || launchingBusy
+                          ? null
+                          : (value) => unawaited(_toggleLaunchAtLogin(value)),
+                    ),
+                  ],
+                ),
+              ),
+              _FormRow(
+                leading: GlyphIcon(
+                  AppGlyphs.wifi,
+                  color: scheme.onSurfaceVariant,
+                ),
+                title: const Text('启动最小化到托盘'),
+                subtitle: const Text('启动后隐藏主窗口，仅在托盘中运行（下次启动生效）'),
+                trailing: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    if (minimizedBusy)
+                      Padding(
+                        padding: const EdgeInsets.symmetric(horizontal: 6),
+                        child: ActivityIndicator(
+                          size: 16,
+                          color: scheme.primary,
+                        ),
+                      ),
+                    Switch(
+                      key: const Key('start-minimized-switch'),
+                      value: preferences.startMinimized,
+                      onChanged: _saving || minimizedBusy
+                          ? null
+                          : (value) => unawaited(_toggleStartMinimized(value)),
+                    ),
+                  ],
+                ),
+              ),
+              _FormRow(
+                leading: GlyphIcon(
+                  AppGlyphs.openExternal,
+                  color: scheme.onSurfaceVariant,
+                ),
+                title: const Text('自动打开登录链接'),
+                subtitle: const Text('新登录地址出现时自动用浏览器打开一次，避免重复打开'),
+                trailing: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    if (autoOpenBusy)
+                      Padding(
+                        padding: const EdgeInsets.symmetric(horizontal: 6),
+                        child: ActivityIndicator(
+                          size: 16,
+                          color: scheme.primary,
+                        ),
+                      ),
+                    Switch(
+                      key: const Key('settings-auto-open-auth'),
+                      value: preferences.autoOpenAuthUrl,
+                      onChanged: _saving || autoOpenBusy
+                          ? null
+                          : (value) => unawaited(_toggleAutoOpenAuthUrl(value)),
+                    ),
+                  ],
+                ),
+              ),
+            ],
+            footer: '窗口位置与大小会自动记录；恢复时会校验并限制在当前显示器的工作区内。',
+          ),
+          _section(
+            context,
+            title: '目录与日志',
             rows: [
               _FormRow(
                 leading: GlyphIcon(
@@ -691,6 +1335,8 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
                 subtitle: Text(
                   effectiveStateDir,
                   key: const Key('settings-state-dir'),
+                  maxLines: 2,
+                  overflow: TextOverflow.ellipsis,
                 ),
                 trailing: CopyButton(
                   text: effectiveStateDir == '—' ? '' : effectiveStateDir,
@@ -707,6 +1353,8 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
                 subtitle: Text(
                   configPath.isEmpty ? '—' : configPath,
                   key: const Key('settings-config-path'),
+                  maxLines: 2,
+                  overflow: TextOverflow.ellipsis,
                 ),
                 trailing: CopyButton(
                   text: configPath,
@@ -723,11 +1371,89 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
                 subtitle: Text(
                   dataDir.isEmpty ? '—' : dataDir,
                   key: const Key('settings-data-dir'),
+                  maxLines: 2,
+                  overflow: TextOverflow.ellipsis,
                 ),
                 trailing: CopyButton(
                   text: dataDir,
                   tooltip: '复制数据目录',
                   message: '已复制数据目录',
+                ),
+              ),
+              _FormRow(
+                leading: GlyphIcon(
+                  AppGlyphs.openExternal,
+                  color: scheme.onSurfaceVariant,
+                ),
+                title: const Text('打开目录'),
+                subtitle: const Text('在文件资源管理器中打开日志目录或配置目录'),
+                child: Wrap(
+                  spacing: 8,
+                  runSpacing: 8,
+                  children: [
+                    Builder(
+                      builder: (context) {
+                        final logsEnabled =
+                            dataDir.isNotEmpty && !logsBusy && !_saving;
+                        final logsWidget = OutlinedButton.icon(
+                          key: const Key('settings-open-logs'),
+                          onPressed: () => unawaited(
+                            _openDirectory('open-logs', dataDir, '日志目录'),
+                          ),
+                          icon: logsBusy
+                              ? ActivityIndicator(
+                                  size: 14,
+                                  color: scheme.primary,
+                                )
+                              : GlyphIcon(
+                                  AppGlyphs.openExternal,
+                                  size: 16,
+                                  color: scheme.primary,
+                                ),
+                          label: Text(logsBusy ? '打开中…' : '打开日志目录'),
+                        );
+                        final configEnabled =
+                            configDir.isNotEmpty && !configBusy && !_saving;
+                        final configWidget = OutlinedButton.icon(
+                          key: const Key('settings-open-config'),
+                          onPressed: () => unawaited(
+                            _openDirectory('open-config', configDir, '配置目录'),
+                          ),
+                          icon: configBusy
+                              ? ActivityIndicator(
+                                  size: 14,
+                                  color: scheme.primary,
+                                )
+                              : GlyphIcon(
+                                  AppGlyphs.openExternal,
+                                  size: 16,
+                                  color: scheme.primary,
+                                ),
+                          label: Text(configBusy ? '打开中…' : '打开配置目录'),
+                        );
+                        return Wrap(
+                          spacing: 8,
+                          runSpacing: 8,
+                          children: [
+                            IgnorePointer(
+                              ignoring: !logsEnabled,
+                              child: Opacity(
+                                opacity: logsEnabled ? 1 : 0.5,
+                                child: logsWidget,
+                              ),
+                            ),
+                            IgnorePointer(
+                              ignoring: !configEnabled,
+                              child: Opacity(
+                                opacity: configEnabled ? 1 : 0.5,
+                                child: configWidget,
+                              ),
+                            ),
+                          ],
+                        );
+                      },
+                    ),
+                  ],
                 ),
               ),
             ],
@@ -738,10 +1464,16 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
             child: Row(
               mainAxisAlignment: MainAxisAlignment.end,
               children: [
-                TextButton(
-                  key: const Key('settings-reset'),
-                  onPressed: _resetDraft,
-                  child: const Text('撤销更改'),
+                IgnorePointer(
+                  ignoring: _saving,
+                  child: Opacity(
+                    opacity: _saving ? 0.5 : 1,
+                    child: TextButton(
+                      key: const Key('settings-reset'),
+                      onPressed: _resetDraft,
+                      child: const Text('撤销更改'),
+                    ),
+                  ),
                 ),
                 const SizedBox(width: 10),
                 FilledButton.icon(
@@ -773,6 +1505,133 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
               ],
             ),
           ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildForwardRow(
+    BuildContext context,
+    int index,
+    List<ForwardRule> draftRules,
+  ) {
+    final scheme = context.colorScheme;
+    final draft = _forwards[index];
+    final listenError = index < _forwardListenErrors.length
+        ? _forwardListenErrors[index]
+        : null;
+    final targetError = index < _forwardTargetErrors.length
+        ? _forwardTargetErrors[index]
+        : null;
+    final status = _forwardStatusFor(index, draftRules);
+    return Container(
+      key: Key('forward-row-$index'),
+      padding: const EdgeInsets.symmetric(vertical: 6),
+      decoration: BoxDecoration(
+        border: Border(
+          bottom: index == _forwards.length - 1
+              ? BorderSide.none
+              : Divider.createBorderSide(context),
+        ),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Expanded(
+                flex: 5,
+                child: TextField(
+                  key: Key('forward-listen-$index'),
+                  controller: draft.listen,
+                  enabled: !_saving,
+                  decoration: InputDecoration(
+                    hintText: '127.0.0.1:5432',
+                    errorText: listenError,
+                  ),
+                  onChanged: (_) {
+                    if (listenError != null) {
+                      setState(() {
+                        _forwardListenErrors = [..._forwardListenErrors]
+                          ..[index] = null;
+                      });
+                    }
+                  },
+                ),
+              ),
+              Padding(
+                padding: const EdgeInsets.fromLTRB(6, 14, 6, 0),
+                child: Text(
+                  '→',
+                  style: AppTextStyle.subheadline
+                      .of(context, emphasized: true)
+                      .copyWith(color: scheme.onSurfaceVariant),
+                ),
+              ),
+              Expanded(
+                flex: 6,
+                child: TextField(
+                  key: Key('forward-target-$index'),
+                  controller: draft.target,
+                  enabled: !_saving,
+                  decoration: InputDecoration(
+                    hintText: 'db.tailnet:5432',
+                    errorText: targetError,
+                  ),
+                  onChanged: (_) {
+                    if (targetError != null) {
+                      setState(() {
+                        _forwardTargetErrors = [..._forwardTargetErrors]
+                          ..[index] = null;
+                      });
+                    }
+                  },
+                ),
+              ),
+              const SizedBox(width: 2),
+              Padding(
+                padding: const EdgeInsets.only(top: 8),
+                child: IgnorePointer(
+                  ignoring: _saving,
+                  child: Opacity(
+                    opacity: _saving ? 0.5 : 1,
+                    child: ActionIconButton(
+                      key: Key('forward-delete-$index'),
+                      glyph: AppGlyphs.close,
+                      tooltip: '删除转发规则',
+                      onPressed: () => _removeForward(index),
+                    ),
+                  ),
+                ),
+              ),
+            ],
+          ),
+          if (status != null)
+            Padding(
+              padding: const EdgeInsets.only(top: 4),
+              child: Align(
+                alignment: Alignment.centerLeft,
+                child: status.hasError
+                    ? Text(
+                        '错误：${status.error}',
+                        key: Key('forward-error-$index'),
+                        maxLines: 2,
+                        overflow: TextOverflow.ellipsis,
+                        style: AppTextStyle.caption1
+                            .of(context)
+                            .copyWith(color: scheme.error),
+                      )
+                    : StatusBadge(
+                        key: Key('forward-status-$index'),
+                        label: status.listening ? '监听中' : '未监听',
+                        color: status.listening
+                            ? scheme.success
+                            : scheme.onSurfaceVariant,
+                      ),
+              ),
+            ),
         ],
       ),
     );
@@ -870,161 +1729,6 @@ class _FormRow extends StatelessWidget {
           if (child != null)
             Padding(padding: const EdgeInsets.only(top: 10), child: child),
         ],
-      ),
-    );
-  }
-}
-
-class _OptionPickerDialog extends StatelessWidget {
-  const _OptionPickerDialog({
-    required this.title,
-    this.subtitle,
-    required this.selectedValue,
-    required this.options,
-  });
-
-  final String title;
-  final String? subtitle;
-  final String selectedValue;
-  final List<_PickerOption> options;
-
-  @override
-  Widget build(BuildContext context) {
-    final scheme = context.colorScheme;
-    final subtitle = this.subtitle;
-    return Container(
-      width: 448,
-      constraints: const BoxConstraints(maxHeight: 500),
-      clipBehavior: Clip.antiAlias,
-      decoration: ShapeDecoration(
-        color: SurfaceLevel.floatingOf(scheme).colorOf(scheme),
-        shape: AppShape.all(AppCorner.alert),
-      ),
-      child: Column(
-        mainAxisSize: MainAxisSize.min,
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
-          Padding(
-            padding: const EdgeInsets.fromLTRB(22, 20, 22, 8),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                Text(
-                  title,
-                  style: AppTextStyle.headline
-                      .of(context, emphasized: true)
-                      .copyWith(color: scheme.onSurface),
-                ),
-                if (subtitle != null)
-                  Padding(
-                    padding: const EdgeInsets.only(top: 4),
-                    child: Text(
-                      subtitle,
-                      style: AppTextStyle.footnote
-                          .of(context)
-                          .copyWith(color: scheme.onSurfaceVariant),
-                    ),
-                  ),
-              ],
-            ),
-          ),
-          Flexible(
-            child: SingleChildScrollView(
-              padding: const EdgeInsets.fromLTRB(10, 4, 10, 12),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.stretch,
-                children: [
-                  for (final option in options)
-                    _OptionTile(
-                      option: option,
-                      selected: option.value == selectedValue,
-                      onTap: option.enabled
-                          ? () => Navigator.of(context).pop(option.value)
-                          : null,
-                    ),
-                ],
-              ),
-            ),
-          ),
-        ],
-      ),
-    );
-  }
-}
-
-class _OptionTile extends StatelessWidget {
-  const _OptionTile({
-    required this.option,
-    required this.selected,
-    required this.onTap,
-  });
-
-  final _PickerOption option;
-  final bool selected;
-  final VoidCallback? onTap;
-
-  @override
-  Widget build(BuildContext context) {
-    final scheme = context.colorScheme;
-    final subtitle = option.subtitle;
-    final trailingLabel = option.trailingLabel;
-    return Padding(
-      padding: const EdgeInsets.symmetric(vertical: 2),
-      child: PressRegion(
-        key: option.key,
-        onTap: onTap,
-        shape: AppShape.all(12),
-        fill: selected
-            ? scheme.primary.withValues(alpha: 0.12)
-            : Colors.transparent,
-        overlay: PressRegion.hoverOverlay,
-        child: Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
-          child: Row(
-            children: [
-              Expanded(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    Text(
-                      option.title,
-                      style: AppTextStyle.subheadline
-                          .of(context, emphasized: selected)
-                          .copyWith(
-                            color: option.enabled
-                                ? scheme.onSurface
-                                : scheme.onSurface.withValues(alpha: 0.38),
-                          ),
-                    ),
-                    if (subtitle != null)
-                      Padding(
-                        padding: const EdgeInsets.only(top: 2),
-                        child: Text(
-                          subtitle,
-                          style: AppTextStyle.footnote
-                              .of(context)
-                              .copyWith(color: scheme.onSurfaceVariant),
-                        ),
-                      ),
-                  ],
-                ),
-              ),
-              if (trailingLabel != null) ...[
-                const SizedBox(width: 8),
-                StatusBadge(
-                  label: trailingLabel,
-                  color: scheme.onSurfaceVariant,
-                ),
-              ],
-              if (selected) ...[
-                const SizedBox(width: 8),
-                GlyphIcon(AppGlyphs.check, size: 18, color: scheme.primary),
-              ],
-            ],
-          ),
-        ),
       ),
     );
   }

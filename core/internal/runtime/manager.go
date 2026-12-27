@@ -299,6 +299,8 @@ func (m *Manager) reconcile(ctx context.Context, gen uint64) {
 		m.mu.Unlock()
 		return
 	}
+	oldIndex := m.interfaceInfo.Index
+	indexChanged := m.active && oldIndex != info.Index
 	m.interfaceInfo = info
 	m.interfaceOK = true
 	m.interfaceErr = ""
@@ -306,6 +308,35 @@ func (m *Manager) reconcile(ctx context.Context, gen uint64) {
 	m.waitingInterface = false
 	active := m.active
 	m.mu.Unlock()
+
+	if indexChanged {
+		m.stopActiveLocked()
+		m.mu.Lock()
+		if gen == m.generation {
+			m.interfaceInfo = info
+			m.interfaceOK = true
+			m.interfaceErr = ""
+			m.runtimeErr = ""
+			m.state = StateStarting
+			m.prefsApplied = false
+		}
+		m.mu.Unlock()
+		m.logf("runtime: interface %q index changed from %d to %d; restarting", cfg.InterfaceName, oldIndex, info.Index)
+		if err := m.startActiveLocked(ctx, cfg, info); err != nil {
+			m.mu.Lock()
+			if gen == m.generation {
+				m.runtimeErr = err.Error()
+				m.state = StateFailed
+				if !m.active {
+					m.waitingInterface = true
+				}
+			}
+			m.mu.Unlock()
+			return
+		}
+		m.reconcileActiveLocked(ctx, gen, cfg)
+		return
+	}
 
 	if wasWaiting && !active {
 		if err := m.startActiveLocked(ctx, cfg, info); err != nil {
@@ -438,8 +469,10 @@ func (m *Manager) Status(ctx context.Context) (*Status, error) {
 		proxy.Error = joinNonEmpty(proxy.Error, proxyErr)
 	}
 	result := &Status{
-		Config: cfg,
-		Proxy:  proxy,
+		Config:   cfg,
+		Proxy:    proxy,
+		ExitNode: cfg.ExitNode,
+		Forwards: m.forwardStatuses(cfg),
 		Interface: InterfaceStatus{
 			Name:      snap.interfaceInfo.Name,
 			Index:     snap.interfaceInfo.Index,
@@ -772,12 +805,39 @@ func (m *Manager) configPath() string {
 }
 
 func (m *Manager) proxyStatus(address string) ProxyStatus {
-	result := ProxyStatus{Address: address}
+	result := ProxyStatus{Address: address, Protocols: config.ProxyProtocols()}
 	if m.opts.Proxy != nil {
 		result = m.opts.Proxy.Status(address)
 	}
 	if result.Address == "" {
 		result.Address = address
+	}
+	if len(result.Protocols) == 0 {
+		result.Protocols = config.ProxyProtocols()
+	}
+	return result
+}
+
+func (m *Manager) forwardStatuses(cfg config.Config) []ForwardStatus {
+	fallback := baseForwardStatuses(cfg.Forwards)
+	provider, ok := m.opts.Proxy.(ForwardStatusProvider)
+	if !ok {
+		return fallback
+	}
+	provided := provider.ForwardsStatus()
+	byListen := make(map[string]ForwardStatus, len(provided))
+	for _, status := range provided {
+		byListen[status.Listen] = status
+	}
+	result := make([]ForwardStatus, 0, len(cfg.Forwards))
+	for i, rule := range cfg.Forwards {
+		if status, exists := byListen[rule.Listen]; exists {
+			status.Listen = rule.Listen
+			status.Target = rule.Target
+			result = append(result, status)
+		} else {
+			result = append(result, fallback[i])
+		}
 	}
 	return result
 }

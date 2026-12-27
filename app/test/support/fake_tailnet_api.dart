@@ -22,6 +22,7 @@ CoreStatus testStatus({
   bool proxyListening = true,
   String proxyAddress = '127.0.0.1:7891',
   String proxyError = '',
+  List<String> proxyProtocols = const ['http', 'socks5'],
   String exitNode = '',
   bool allowPublic = false,
   bool acceptRoutes = false,
@@ -30,10 +31,23 @@ CoreStatus testStatus({
   String stateDir = '',
   bool ephemeral = false,
   bool exitNodeAllowLanAccess = true,
+  List<ForwardRule> forwards = const [],
+  ProxyAuthConfig proxyAuth = const ProxyAuthConfig(),
+  List<ForwardStatus> forwardStatuses = const [],
   String dataDir = 'C:/Users/test/AppData/Roaming/tailnet',
   String configPath = 'C:/Users/test/AppData/Roaming/tailnet/config.json',
   String version = '0.1.0',
 }) {
+  final resolvedForwardStatuses = forwardStatuses.isNotEmpty
+      ? forwardStatuses
+      : [
+          for (final rule in forwards)
+            ForwardStatus(
+              listen: rule.listen,
+              target: rule.target,
+              listening: proxyListening,
+            ),
+        ];
   return CoreStatus(
     state: state,
     backendState: backendState,
@@ -46,6 +60,8 @@ CoreStatus testStatus({
     health: health,
     routes: routes,
     peers: peers,
+    exitNode: exitNode,
+    forwards: resolvedForwardStatuses,
     config: Config(
       interfaceName: interfaceName,
       listenAddr: listenAddr,
@@ -57,11 +73,14 @@ CoreStatus testStatus({
       exitNodeAllowLanAccess: exitNodeAllowLanAccess,
       ephemeral: ephemeral,
       allowPublic: allowPublic,
+      forwards: forwards,
+      proxyAuth: proxyAuth,
     ),
     proxy: ProxyStatus(
       listening: proxyListening,
       address: proxyAddress,
       error: proxyError,
+      protocols: proxyProtocols,
     ),
     interface: InterfaceStatus(
       name: interfaceName,
@@ -72,6 +91,40 @@ CoreStatus testStatus({
     dataDir: dataDir,
     configPath: configPath,
     version: version,
+  );
+}
+
+CoreHealth testHealth({
+  bool ok = true,
+  String version = '0.1.0',
+  CoreState state = CoreState.running,
+  bool online = true,
+  bool interfaceAvailable = true,
+  bool proxyListening = true,
+  List<String> protocols = const ['http', 'socks5'],
+  int forwardsListening = 0,
+  int forwardsTotal = 0,
+  String error = '',
+  MemoryHealth memory = const MemoryHealth(
+    allocBytes: 8 * 1024 * 1024,
+    heapAllocBytes: 12 * 1024 * 1024,
+    sysBytes: 24 * 1024 * 1024,
+    numGC: 3,
+    limitBytes: 512 * 1024 * 1024,
+  ),
+}) {
+  return CoreHealth(
+    ok: ok,
+    version: version,
+    state: state,
+    online: online,
+    interfaceAvailable: interfaceAvailable,
+    proxyListening: proxyListening,
+    protocols: protocols,
+    forwardsListening: forwardsListening,
+    forwardsTotal: forwardsTotal,
+    error: error,
+    memory: memory,
   );
 }
 
@@ -87,6 +140,8 @@ SettingsResponse testSettings({
   bool acceptRoutes = false,
   bool ephemeral = false,
   bool exitNodeAllowLanAccess = true,
+  List<ForwardRule> forwards = const [],
+  ProxyAuthConfig proxyAuth = const ProxyAuthConfig(),
   String dataDir = 'C:/Users/test/AppData/Roaming/tailnet',
   String configPath = 'C:/Users/test/AppData/Roaming/tailnet/config.json',
 }) {
@@ -103,6 +158,8 @@ SettingsResponse testSettings({
       exitNodeAllowLanAccess: exitNodeAllowLanAccess,
       ephemeral: ephemeral,
       allowPublic: allowPublic,
+      forwards: forwards,
+      proxyAuth: proxyAuth,
     ),
     dataDir: dataDir,
     configPath: configPath,
@@ -115,6 +172,7 @@ const testInterfaces = [
     index: 12,
     addresses: ['192.168.1.20/24'],
     up: true,
+    isDefault: true,
   ),
   InterfaceInfo(
     name: 'Ethernet',
@@ -132,6 +190,8 @@ const testInterfaces = [
 ];
 
 Config applyConfigPatch(Config config, Map<String, Object?> patch) {
+  final rawForwards = patch['forwards'];
+  final rawProxyAuth = patch['proxyAuth'];
   return Config(
     interfaceName: patch['interfaceName'] as String? ?? config.interfaceName,
     listenAddr: patch['listenAddr'] as String? ?? config.listenAddr,
@@ -146,23 +206,44 @@ Config applyConfigPatch(Config config, Map<String, Object?> patch) {
         config.exitNodeAllowLanAccess,
     ephemeral: patch['ephemeral'] as bool? ?? config.ephemeral,
     allowPublic: patch['allowPublic'] as bool? ?? config.allowPublic,
+    forwards: rawForwards is List
+        ? [
+            for (final item in rawForwards)
+              if (item is Map)
+                ForwardRule(
+                  listen: '${item['listen'] ?? ''}',
+                  target: '${item['target'] ?? ''}',
+                ),
+          ]
+        : config.forwards,
+    proxyAuth: rawProxyAuth is Map
+        ? ProxyAuthConfig(
+            username: '${rawProxyAuth['username'] ?? ''}',
+            password: '${rawProxyAuth['password'] ?? ''}',
+            passwordFile: '${rawProxyAuth['passwordFile'] ?? ''}',
+          )
+        : config.proxyAuth,
   );
 }
 
 class FakeTailnetApi implements TailnetApi {
   FakeTailnetApi({
     CoreStatus? status,
+    CoreHealth? health,
     SettingsResponse? settings,
     List<InterfaceInfo>? interfaces,
   }) : status = status ?? testStatus(),
+       health = health ?? testHealth(),
        settings = settings ?? testSettings(),
        interfaces = interfaces ?? testInterfaces;
 
   CoreStatus status;
+  CoreHealth health;
   SettingsResponse settings;
   List<InterfaceInfo> interfaces;
 
   Object? fetchStatusError;
+  Object? fetchHealthError;
   Object? fetchSettingsError;
   Object? fetchInterfacesError;
   Object? loginError;
@@ -170,6 +251,9 @@ class FakeTailnetApi implements TailnetApi {
   Object? updateSettingsError;
   Object? exitNodeError;
   Object? pingError;
+  final Map<String, Object?> pingErrors = {};
+  final Map<String, PingResult> pingResults = {};
+  final Map<String, Completer<void>> pingGates = {};
 
   Duration statusDelay = Duration.zero;
   Duration pingDelay = Duration.zero;
@@ -187,10 +271,13 @@ class FakeTailnetApi implements TailnetApi {
   int shutdownCalls = 0;
   int closeCalls = 0;
   int fetchStatusCalls = 0;
+  int fetchHealthCalls = 0;
   int fetchSettingsCalls = 0;
   int fetchInterfacesCalls = 0;
   int activeStatusCalls = 0;
   int maxConcurrentStatusCalls = 0;
+  int activePingCalls = 0;
+  int maxConcurrentPingCalls = 0;
 
   PingResult pingResult = const PingResult(latencyMs: 12, direct: true);
 
@@ -217,6 +304,16 @@ class FakeTailnetApi implements TailnetApi {
     } finally {
       activeStatusCalls--;
     }
+  }
+
+  @override
+  Future<CoreHealth> fetchHealth() async {
+    fetchHealthCalls++;
+    final error = fetchHealthError;
+    if (error != null) {
+      throw error;
+    }
+    return health;
   }
 
   @override
@@ -255,7 +352,18 @@ class FakeTailnetApi implements TailnetApi {
       throw error;
     }
     final config = applyConfigPatch(status.config, patch);
-    status = status.copyWith(config: config);
+    status = status.copyWith(
+      config: config,
+      exitNode: config.exitNode,
+      forwards: [
+        for (final rule in config.forwards)
+          ForwardStatus(
+            listen: rule.listen,
+            target: rule.target,
+            listening: status.proxy.listening,
+          ),
+      ],
+    );
     settings = settings.copyWith(config: config);
     return status;
   }
@@ -289,7 +397,7 @@ class FakeTailnetApi implements TailnetApi {
       throw error;
     }
     final config = status.config.copyWith(exitNode: exitNode);
-    status = status.copyWith(config: config);
+    status = status.copyWith(config: config, exitNode: exitNode);
     settings = settings.copyWith(config: config);
     return status;
   }
@@ -297,18 +405,26 @@ class FakeTailnetApi implements TailnetApi {
   @override
   Future<PingResult> ping(String address) async {
     pingCalls.add(address);
-    final gate = pingGate;
-    if (gate != null) {
-      await gate.future;
+    activePingCalls++;
+    if (activePingCalls > maxConcurrentPingCalls) {
+      maxConcurrentPingCalls = activePingCalls;
     }
-    if (pingDelay > Duration.zero) {
-      await Future<void>.delayed(pingDelay);
+    try {
+      final gate = pingGates[address] ?? pingGate;
+      if (gate != null) {
+        await gate.future;
+      }
+      if (pingDelay > Duration.zero) {
+        await Future<void>.delayed(pingDelay);
+      }
+      final error = pingErrors[address] ?? pingError;
+      if (error != null) {
+        throw error;
+      }
+      return pingResults[address] ?? pingResult;
+    } finally {
+      activePingCalls--;
     }
-    final error = pingError;
-    if (error != null) {
-      throw error;
-    }
-    return pingResult;
   }
 
   @override

@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
+	"reflect"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -325,7 +326,7 @@ func TestInterfacesAndStatus(t *testing.T) {
 		!gotStatus.Online || len(gotStatus.Peers) != 1 || gotStatus.Peers[0].RelayName != "Los Angeles" {
 		t.Fatalf("status response = %+v", gotStatus)
 	}
-	if gotStatus.Config != service.status.Config || gotStatus.Proxy.Address != "127.0.0.1:7891" ||
+	if !reflect.DeepEqual(gotStatus.Config, service.status.Config) || gotStatus.Proxy.Address != "127.0.0.1:7891" ||
 		gotStatus.Interface.Index != 12 || gotStatus.Version != config.Version {
 		t.Fatalf("status nested fields = %+v", gotStatus)
 	}
@@ -361,7 +362,7 @@ func TestSettingsGetPutValidationAndBodyLimit(t *testing.T) {
 	if err := json.Unmarshal(rec.Body.Bytes(), &settings); err != nil {
 		t.Fatal(err)
 	}
-	if settings.Config != cfg || settings.DataDir != `D:\data` || settings.ConfigPath != `D:\data\config.json` {
+	if !reflect.DeepEqual(settings.Config, cfg) || settings.DataDir != `D:\data` || settings.ConfigPath != `D:\data\config.json` {
 		t.Fatalf("settings response = %+v", settings)
 	}
 

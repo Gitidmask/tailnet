@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -179,7 +180,7 @@ func TestLoadMissingReturnsDefaultsAndLoadFillsDefaults(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Load(missing) = %v", err)
 	}
-	if cfg != config.Default() {
+	if !reflect.DeepEqual(cfg, config.Default()) {
 		t.Fatalf("Load(missing) = %+v, want defaults", cfg)
 	}
 
@@ -229,7 +230,7 @@ func TestSaveAtomicOverwrite(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Load(after save) = %v", err)
 	}
-	if got != second {
+	if !reflect.DeepEqual(got, second) {
 		t.Fatalf("Load(after save) = %+v, want %+v", got, second)
 	}
 
@@ -369,7 +370,7 @@ func TestStorePersistsAndClearsAuthKey(t *testing.T) {
 	if store.Path() != path {
 		t.Fatalf("Store.Path() = %q, want %q", store.Path(), path)
 	}
-	if got := store.Current(); got != cfg {
+	if got := store.Current(); !reflect.DeepEqual(got, cfg) {
 		t.Fatalf("Store.Current() = %+v, want %+v", got, cfg)
 	}
 
@@ -382,7 +383,7 @@ func TestStorePersistsAndClearsAuthKey(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if onDisk != next {
+	if !reflect.DeepEqual(onDisk, next) {
 		t.Fatalf("disk config = %+v, want %+v", onDisk, next)
 	}
 

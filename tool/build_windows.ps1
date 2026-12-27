@@ -18,8 +18,10 @@ $repoRoot = Split-Path -Parent $PSScriptRoot
 $coreDir = Join-Path $repoRoot 'core'
 $appDir = Join-Path $repoRoot 'app'
 $coreOutput = Join-Path $coreDir 'build\tailnet-core.exe'
+$launcherOutput = Join-Path $coreDir 'build\tailnet-core-launcher.exe'
 $releaseDir = Join-Path $appDir "build\windows\x64\runner\$Configuration"
 $releaseCore = Join-Path $releaseDir 'tailnet-core.exe'
+$releaseLauncher = Join-Path $releaseDir 'tailnet-core-launcher.exe'
 $issPath = Join-Path $repoRoot 'packaging\windows\tailnet.iss'
 $distDir = Join-Path $repoRoot 'dist'
 $installerPath = Join-Path $distDir 'tailnet-windows-x64-setup.exe'
@@ -107,7 +109,7 @@ Invoke-External -FilePath $go -ArgumentList @(
     'build',
     '-trimpath',
     '-ldflags',
-    '-s -w -H=windowsgui',
+    '-s -w',
     '-o',
     'build/tailnet-core.exe',
     './cmd/tailnet-core'
@@ -115,6 +117,20 @@ Invoke-External -FilePath $go -ArgumentList @(
 
 if (-not (Test-Path -LiteralPath $coreOutput -PathType Leaf)) {
     throw "Go 构建未生成预期文件：$coreOutput"
+}
+
+Invoke-External -FilePath $go -ArgumentList @(
+    'build',
+    '-trimpath',
+    '-ldflags',
+    '-s -w -H=windowsgui',
+    '-o',
+    'build/tailnet-core-launcher.exe',
+    './cmd/tailnet-core-launcher'
+) -WorkingDirectory $coreDir -Description '构建 tailnet-core-launcher.exe'
+
+if (-not (Test-Path -LiteralPath $launcherOutput -PathType Leaf)) {
+    throw "Go 构建未生成预期文件：$launcherOutput"
 }
 
 Invoke-External -FilePath $flutter -ArgumentList @('pub', 'get') -WorkingDirectory $appDir -Description '运行 flutter pub get'
@@ -136,6 +152,10 @@ if (-not (Test-Path -LiteralPath $appExe -PathType Leaf)) {
 Copy-Item -LiteralPath $coreOutput -Destination $releaseCore -Force
 if (-not (Test-Path -LiteralPath $releaseCore -PathType Leaf)) {
     throw "复制 tailnet-core.exe 失败：$releaseCore"
+}
+Copy-Item -LiteralPath $launcherOutput -Destination $releaseLauncher -Force
+if (-not (Test-Path -LiteralPath $releaseLauncher -PathType Leaf)) {
+    throw "复制 tailnet-core-launcher.exe 失败：$releaseLauncher"
 }
 
 if ($SkipInstaller) {

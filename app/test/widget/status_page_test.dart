@@ -1,5 +1,7 @@
 import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:prism_ui/prism_ui.dart' show Switch;
+import 'package:tailnet/src/core/api.dart';
 import 'package:tailnet/src/models/models.dart';
 
 import '../support/fake_tailnet_api.dart';
@@ -78,16 +80,20 @@ void main() {
       tester.widget<Text>(find.byKey(const Key('status-auth-url'))).data,
       authUrl,
     );
+    expect(harness.opened, [authUrl]);
 
     await tester.ensureVisible(find.byKey(const Key('status-copy-auth-url')));
     await tester.tap(find.byKey(const Key('status-copy-auth-url')));
     await tester.pump();
     expect(harness.copied, [authUrl]);
 
+    harness.opened.clear();
     await tester.tap(find.byKey(const Key('status-open-auth-url')));
     await tester.pump();
     expect(harness.opened, [authUrl]);
 
+    await tester.ensureVisible(find.byKey(const Key('status-login-button')));
+    await tester.pumpAndSettle();
     await tester.tap(find.byKey(const Key('status-login-button')));
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 50));
@@ -168,5 +174,155 @@ void main() {
       findsOneWidget,
     );
     expect(find.textContaining('等待管理员'), findsOneWidget);
+    expect(find.byKey(const Key('status-approval-guidance')), findsOneWidget);
+    expect(find.byKey(const Key('status-login-button')), findsNothing);
+  });
+
+  testWidgets('auth URL auto-opens once and stays clickable', (tester) async {
+    const authUrl = 'https://login.tailscale.com/a/auto-open';
+    final api = FakeTailnetApi(
+      status: testStatus(
+        state: CoreState.needsLogin,
+        backendState: 'NeedsLogin',
+        online: false,
+        proxyListening: false,
+        authUrl: authUrl,
+      ),
+    );
+    final harness = await pumpTailnetApp(tester, api: api);
+
+    expect(harness.opened, [authUrl]);
+    expect(find.byKey(const Key('status-auto-open-auth')), findsOneWidget);
+    expect(find.byKey(const Key('status-approval-guidance')), findsNothing);
+
+    harness.opened.clear();
+    await tester.tap(find.byKey(const Key('status-auth-url')));
+    await tester.pump();
+    expect(harness.opened, [authUrl]);
+  });
+
+  testWidgets(
+    'auto-open deduplicates, opens new URLs and resets after running',
+    (tester) async {
+      const firstUrl = 'https://login.tailscale.com/a/first';
+      const secondUrl = 'https://login.tailscale.com/a/second';
+      final api = FakeTailnetApi(
+        status: testStatus(
+          state: CoreState.needsLogin,
+          backendState: 'NeedsLogin',
+          online: false,
+          proxyListening: false,
+          authUrl: firstUrl,
+        ),
+      );
+      final harness = await pumpTailnetApp(tester, api: api);
+      expect(harness.opened, [firstUrl]);
+
+      await tester.tap(find.byKey(const Key('status-refresh')));
+      await tester.pumpAndSettle();
+      expect(harness.opened, [firstUrl]);
+
+      api.status = api.status.copyWith(authUrl: secondUrl);
+      await tester.tap(find.byKey(const Key('status-refresh')));
+      await tester.pumpAndSettle();
+      expect(harness.opened, [firstUrl, secondUrl]);
+
+      api.status = testStatus(state: CoreState.running, authUrl: secondUrl);
+      await tester.tap(find.byKey(const Key('status-refresh')));
+      await tester.pumpAndSettle();
+      expect(find.byKey(const Key('status-auth-url')), findsNothing);
+      expect(find.byKey(const Key('status-login-button')), findsNothing);
+      expect(find.byKey(const Key('status-logout-button')), findsOneWidget);
+
+      api.status = testStatus(
+        state: CoreState.needsLogin,
+        backendState: 'NeedsLogin',
+        online: false,
+        proxyListening: false,
+        authUrl: secondUrl,
+      );
+      await tester.tap(find.byKey(const Key('status-refresh')));
+      await tester.pumpAndSettle();
+      expect(harness.opened, [firstUrl, secondUrl, secondUrl]);
+    },
+  );
+
+  testWidgets('auto-open can be disabled and enabled from the login panel', (
+    tester,
+  ) async {
+    const authUrl = 'https://login.tailscale.com/a/toggle';
+    final api = FakeTailnetApi(
+      status: testStatus(
+        state: CoreState.needsLogin,
+        backendState: 'NeedsLogin',
+        online: false,
+        proxyListening: false,
+        authUrl: authUrl,
+      ),
+    );
+    final harness = await pumpTailnetApp(
+      tester,
+      api: api,
+      initialPreferences: const AppPreferences(autoOpenAuthUrl: false),
+    );
+    expect(harness.opened, isEmpty);
+    expect(
+      tester
+          .widget<Switch>(find.byKey(const Key('status-auto-open-auth')))
+          .value,
+      isFalse,
+    );
+
+    await tester.ensureVisible(find.byKey(const Key('status-auto-open-auth')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const Key('status-auto-open-auth')));
+    await tester.pumpAndSettle();
+    expect(harness.opened, [authUrl]);
+    expect(harness.preferencesStore.value.autoOpenAuthUrl, isTrue);
+    expect(
+      tester
+          .widget<Switch>(find.byKey(const Key('status-auto-open-auth')))
+          .value,
+      isTrue,
+    );
+
+    await tester.ensureVisible(find.byKey(const Key('status-refresh')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const Key('status-refresh')));
+    await tester.pumpAndSettle();
+    expect(harness.opened, [authUrl]);
+  });
+
+  testWidgets('status shows health summary and proxy protocols', (
+    tester,
+  ) async {
+    final api = FakeTailnetApi();
+    await pumpTailnetApp(tester, api: api);
+
+    expect(find.byKey(const Key('status-health-summary')), findsOneWidget);
+    final summary = tester
+        .widget<Text>(find.byKey(const Key('status-health-summary')))
+        .data!;
+    expect(summary, contains('v0.1.0'));
+    expect(summary, contains('http/socks5'));
+  });
+
+  testWidgets('health endpoint failure is shown without hiding status', (
+    tester,
+  ) async {
+    final api = FakeTailnetApi()
+      ..fetchHealthError = const ApiException('health unavailable');
+    await pumpTailnetApp(tester, api: api);
+
+    expect(find.byKey(const Key('status-health-summary')), findsOneWidget);
+    expect(find.byKey(const Key('status-health-error')), findsOneWidget);
+    expect(find.textContaining('health unavailable'), findsOneWidget);
+    expect(
+      find.descendant(
+        of: find.byKey(const Key('status-state')),
+        matching: find.text('已连接'),
+      ),
+      findsOneWidget,
+    );
   });
 }

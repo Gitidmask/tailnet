@@ -7,6 +7,9 @@ import 'package:tailnet/src/models/models.dart';
 import 'package:tailnet/src/state/providers.dart';
 import 'package:tailnet/src/ui/glyphs.dart';
 
+export 'package:tailnet/src/models/formatting.dart';
+export 'package:tailnet/src/models/validation.dart';
+
 Color coreStateColor(BuildContext context, CoreState state) {
   final scheme = context.colorScheme;
   return switch (state) {
@@ -66,6 +69,27 @@ String formatPingResult(PingResult result, {Peer? peer}) {
   return '${result.latencyMs} ms · $mode';
 }
 
+bool isCurrentExitNode(Peer peer, String exitNode) {
+  if (peer.exitNode) {
+    return true;
+  }
+  final target = exitNode.trim().toLowerCase();
+  if (target.isEmpty || target.startsWith('auto:')) {
+    return false;
+  }
+  final hostname = peer.hostname.trim().toLowerCase();
+  if (hostname.isNotEmpty) {
+    if (hostname == target || target.startsWith('$hostname.')) {
+      return true;
+    }
+    final shortName = hostname.split('.').first;
+    if (shortName.isNotEmpty && shortName == target) {
+      return true;
+    }
+  }
+  return peer.addresses.any((address) => address.toLowerCase() == target);
+}
+
 enum NoticeLevel { info, success, warning, error }
 
 class NoticeBanner extends StatelessWidget {
@@ -77,6 +101,7 @@ class NoticeBanner extends StatelessWidget {
     this.glyph,
     this.action,
     this.padding = const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
+    this.messageMaxLines = 3,
   });
 
   final String message;
@@ -85,6 +110,7 @@ class NoticeBanner extends StatelessWidget {
   final Glyph? glyph;
   final Widget? action;
   final EdgeInsets padding;
+  final int? messageMaxLines;
 
   @override
   Widget build(BuildContext context) {
@@ -138,6 +164,10 @@ class NoticeBanner extends StatelessWidget {
                 if (title != null) const SizedBox(height: 2),
                 Text(
                   message,
+                  maxLines: messageMaxLines,
+                  overflow: messageMaxLines == null
+                      ? TextOverflow.visible
+                      : TextOverflow.ellipsis,
                   style:
                       (title == null
                               ? AppTextStyle.subheadline.of(
@@ -308,7 +338,15 @@ Future<void> copyWithFeedback(
   if (text.trim().isEmpty) {
     return;
   }
-  await ref.read(clipboardWriterProvider)(text);
+  try {
+    await ref.read(clipboardWriterProvider)(text);
+  } catch (error) {
+    if (context.mounted) {
+      BannerHost.maybeOf(context)
+          ?.show('复制失败：${errorTextOf(error)}', level: BannerLevel.error);
+    }
+    return;
+  }
   if (!context.mounted) {
     return;
   }
@@ -394,58 +432,4 @@ String describeState(
     case CoreState.unknown:
       return '正在等待 tailnet-core 状态…';
   }
-}
-
-String? validateListenAddr(String value) {
-  final text = value.trim();
-  if (text.isEmpty) {
-    return '请输入监听地址';
-  }
-  final match = RegExp(r'^(\[[^\]]+\]|[^:]+):(\d+)$').firstMatch(text);
-  if (match == null) {
-    return '格式应为 127.0.0.1:7891 或 [::1]:7891';
-  }
-  final host = match.group(1)!;
-  final port = int.tryParse(match.group(2)!) ?? 0;
-  final hostValid = switch (host) {
-    '127.0.0.1' || 'localhost' || '[::1]' => true,
-    _ => false,
-  };
-  if (!hostValid) {
-    return '仅支持回环地址 127.0.0.1、localhost 或 [::1]';
-  }
-  if (port < 1 || port > 65535) {
-    return '端口需在 1-65535 之间';
-  }
-  return null;
-}
-
-String? validateControlUrl(String value) {
-  final text = value.trim();
-  if (text.isEmpty) {
-    return null;
-  }
-  final uri = Uri.tryParse(text);
-  if (uri == null ||
-      (uri.scheme != 'http' && uri.scheme != 'https') ||
-      uri.host.isEmpty) {
-    return '请输入有效的 http:// 或 https:// 地址';
-  }
-  return null;
-}
-
-String? validateHostname(String value) {
-  final text = value.trim();
-  if (text.contains(RegExp(r'\s'))) {
-    return '主机名不能包含空白字符';
-  }
-  return null;
-}
-
-String? validateExitNode(String value) {
-  final text = value.trim();
-  if (text.contains(RegExp(r'\s'))) {
-    return '出口节点不能包含空白字符';
-  }
-  return null;
 }

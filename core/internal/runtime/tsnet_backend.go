@@ -24,10 +24,14 @@ type tsnetBackend struct {
 	srv     *tsnet.Server
 	started bool
 	closed  bool
+	authKey string
 }
 
 func newTSNetBackend(info bind.InterfaceInfo, cfg config.Config, stateDir string, logger *log.Logger) Backend {
-	return &tsnetBackend{srv: newTSNetServer(info, cfg, stateDir, logger)}
+	return &tsnetBackend{
+		srv:     newTSNetServer(info, cfg, stateDir, logger),
+		authKey: cfg.AuthKey,
+	}
 }
 
 func newTSNetServer(info bind.InterfaceInfo, cfg config.Config, stateDir string, logger *log.Logger) *tsnet.Server {
@@ -85,11 +89,19 @@ func (b *tsnetBackend) Start() error {
 	if err := os.MkdirAll(b.srv.Dir, 0o700); err != nil {
 		return fmt.Errorf("create tsnet state directory %s: %w", b.srv.Dir, err)
 	}
+	_ = os.Chmod(b.srv.Dir, 0o700)
 	if err := b.srv.Start(); err != nil {
-		return fmt.Errorf("start tsnet: %w", err)
+		return fmt.Errorf("start tsnet: %w", b.redactError(err))
 	}
 	b.started = true
 	return nil
+}
+
+func (b *tsnetBackend) redactError(err error) error {
+	if err == nil || b.authKey == "" {
+		return err
+	}
+	return errors.New(strings.ReplaceAll(err.Error(), b.authKey, "[redacted]"))
 }
 
 func (b *tsnetBackend) Close() error {
@@ -100,7 +112,7 @@ func (b *tsnetBackend) Close() error {
 	}
 	b.closed = true
 	if err := b.srv.Close(); err != nil {
-		return fmt.Errorf("close tsnet: %w", err)
+		return fmt.Errorf("close tsnet: %w", b.redactError(err))
 	}
 	return nil
 }

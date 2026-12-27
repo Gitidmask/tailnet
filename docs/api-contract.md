@@ -7,12 +7,17 @@ GPL-3.0.
 
 - `tailnet.exe` — Flutter desktop UI. Owns the window, tray icon, and sidecar lifecycle.
 - `tailnet-core.exe` — Go service. Owns `tsnet.Server`, interface binding, the loopback HTTP/SOCKS5
-  proxy, TCP forwards, and the loopback control API.
+  proxy, TCP forwards, and the loopback control API. It uses the console subsystem so
+  `tailnet-core.exe status` / `logout` work directly from a terminal.
+- `tailnet-core-launcher.exe` — Windows GUI-subsystem helper shipped beside `tailnet-core.exe`.
+  The UI launches it instead of opening a console window; it starts the sibling `tailnet-core.exe`
+  with `CREATE_NO_WINDOW`, inherits its stdout/stderr pipes, waits for it, propagates its exit code,
+  and assigns it to a kill-on-close Job Object so terminating the helper cannot orphan the core.
 
-The UI launches `tailnet-core.exe` from the same directory as `tailnet.exe` (override with
-`TAILNET_CORE_PATH`). It creates a random control token, sets `TAILNET_CONTROL_TOKEN`, and passes
-`--control-listen 127.0.0.1:0`. The core starts its control API first, writes exactly one line to
-stdout:
+The UI resolves `tailnet-core.exe` from the same directory as `tailnet.exe` (override with
+`TAILNET_CORE_PATH`), prefers the sibling `tailnet-core-launcher.exe` when present, creates a random
+control token, sets `TAILNET_CONTROL_TOKEN`, and passes `--control-listen 127.0.0.1:0`. The core
+starts its control API first, writes exactly one line to stdout:
 
 ```text
 TAILNET_READY {"control":"127.0.0.1:54321","proxy":"127.0.0.1:7891"}
@@ -24,6 +29,30 @@ that prefix appears (20 s timeout), then polls `GET /api/status` every 1000 ms. 
 
 Data directory: `%APPDATA%\tailnet` (override with `--data-dir` or `TAILNET_DATA_DIR`). Config:
 `<dataDir>\config.json`. Tailscale state: `<dataDir>\state` unless `config.stateDir` is set.
+
+### Headless CLI and session file
+
+After the control listener is ready and before emitting `TAILNET_READY`, the core atomically writes
+`<dataDir>\control.session.json` with mode `0600` (best effort):
+
+```json
+{"control":"127.0.0.1:54321","token":"..."}
+```
+
+The session file is removed on normal shutdown. A missing or stale file must produce a clear CLI
+error; the token must never be printed by the core or CLI.
+
+- `tailnet-core.exe status [--data-dir DIR]` sends `GET /api/status` with
+  `Authorization: Bearer <token>` and writes the API JSON to stdout on 2xx.
+- `tailnet-core.exe logout [--data-dir DIR]` sends `POST /api/logout` the same way and writes the
+  API JSON to stdout on 2xx.
+- `--data-dir` defaults through `TAILNET_DATA_DIR` and `%APPDATA%\tailnet` using the same
+  resolution as service mode. CLI requests use the session loopback address, do not follow
+  redirects or environment proxies, and have bounded timeouts.
+- Non-2xx responses, connection failures, malformed responses, and missing/stale sessions write a
+  readable message to stderr and exit nonzero. JSON error messages (for example `409` from
+  `logout`) are extracted from the API `{"error":"..."}` body.
+- Service mode `TAILNET_READY` output and behavior are unchanged.
 
 The core takes an exclusive process-lifetime lock at `<stateDir>\tailnet-core.lock` before starting
 the control API or runtime. A second core for the same state directory reports a clear error and
@@ -114,9 +143,11 @@ Requires bearer auth. The control API returns 200 whenever it is reachable:
 }
 ```
 
-`ok` is true only when the status query succeeds, `state != "failed"`, and `error` is empty. If the
-status query fails, return `200` with `ok:false`, `state:"unknown"`, and an explanatory `error`.
-`protocols` is always a non-null array.
+`error` merges every non-empty value among `status.error`, `status.proxy.error`, and
+`status.interface.error` with `"; "` in that order, without credentials. `ok` is true only when the
+status query succeeds, `state != "failed"`, and the merged `error` is empty. If the status query
+fails, return `200` with `ok:false`, `state:"unknown"`, and an explanatory `error`. `protocols` is
+always a non-null array.
 
 ### `GET /api/interfaces`
 

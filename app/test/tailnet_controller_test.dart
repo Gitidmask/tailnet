@@ -111,6 +111,36 @@ void main() {
       expect(state.statusError, '控制服务暂时不可用');
       expect(state.settings?.config.interfaceName, 'WLAN');
     });
+
+    test('loads health and tolerates a health endpoint failure', () async {
+      final api = FakeTailnetApi(
+        health: testHealth(
+          version: '0.2.0',
+          forwardsListening: 1,
+          forwardsTotal: 2,
+        ),
+      );
+      final container = createContainer(api: api);
+      container.read(tailnetControllerProvider);
+      await flush();
+
+      var state = container.read(tailnetControllerProvider);
+      expect(state.phase, AppPhase.ready);
+      expect(state.health?.version, '0.2.0');
+      expect(state.health?.forwardsListening, 1);
+      expect(state.healthError, isNull);
+
+      final failing = FakeTailnetApi()
+        ..fetchHealthError = const ApiException('health unavailable');
+      final failedHealth = createContainer(api: failing);
+      failedHealth.read(tailnetControllerProvider);
+      await flush();
+      state = failedHealth.read(tailnetControllerProvider);
+      expect(state.phase, AppPhase.ready);
+      expect(state.health, isNull);
+      expect(state.healthError, 'health unavailable');
+      expect(state.status?.state, CoreState.running);
+    });
   });
 
   group('polling', () {
@@ -157,6 +187,47 @@ void main() {
       expect(state.statusError, isNull);
       expect(state.status?.hostname, 'recovered-pc');
     });
+
+    test(
+      'polling refreshes health and clears pending auth when running',
+      () async {
+        final api = FakeTailnetApi(
+          status: testStatus(
+            state: CoreState.needsLogin,
+            backendState: 'NeedsLogin',
+            online: false,
+            proxyListening: false,
+            authUrl: 'https://login.tailscale.com/a/pending',
+            exitNode: 'nas',
+          ),
+        );
+        final container = createContainer(
+          api: api,
+          pollInterval: const Duration(milliseconds: 15),
+        );
+        container.read(tailnetControllerProvider);
+        await flush();
+        expect(
+          container.read(tailnetControllerProvider).status?.authUrl,
+          'https://login.tailscale.com/a/pending',
+        );
+
+        api.status = testStatus(
+          state: CoreState.running,
+          authUrl: 'https://login.tailscale.com/a/stale',
+          exitNode: 'nas',
+        );
+        api.health = testHealth(forwardsListening: 2, forwardsTotal: 3);
+        await Future<void>.delayed(const Duration(milliseconds: 60));
+
+        final state = container.read(tailnetControllerProvider);
+        expect(state.status?.state, CoreState.running);
+        expect(state.status?.authUrl, '');
+        expect(state.status?.exitNode, 'nas');
+        expect(state.health?.forwardsListening, 2);
+        expect(api.fetchHealthCalls, greaterThanOrEqualTo(2));
+      },
+    );
   });
 
   group('actions', () {
@@ -190,7 +261,31 @@ void main() {
       final state = container.read(tailnetControllerProvider);
       expect(state.status?.config.exitNode, 'nas');
       expect(state.settings?.config.exitNode, 'nas');
+      expect(state.status?.exitNode, 'nas');
+      expect(api.fetchStatusCalls, 2);
     });
+
+    test(
+      'running status returned from settings clears stale authUrl',
+      () async {
+        final api = FakeTailnetApi(
+          status: testStatus(
+            state: CoreState.running,
+            authUrl: 'https://login.tailscale.com/a/stale',
+          ),
+        );
+        final container = createContainer(api: api);
+        container.read(tailnetControllerProvider);
+        await flush();
+        final controller = container.read(tailnetControllerProvider.notifier);
+
+        await controller.saveSettings({'allowPublic': true});
+
+        final state = container.read(tailnetControllerProvider);
+        expect(state.status?.config.allowPublic, isTrue);
+        expect(state.status?.authUrl, '');
+      },
+    );
 
     test(
       'saveSettings applies the patch then refreshes settings and status',

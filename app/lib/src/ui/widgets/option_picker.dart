@@ -60,62 +60,77 @@ class OptionPickerDialog extends StatelessWidget {
   Widget build(BuildContext context) {
     final scheme = context.colorScheme;
     final subtitle = this.subtitle;
-    return Container(
-      width: 448,
-      constraints: const BoxConstraints(maxHeight: 500),
-      clipBehavior: Clip.antiAlias,
-      decoration: ShapeDecoration(
-        color: SurfaceLevel.floatingOf(scheme).colorOf(scheme),
-        shape: AppShape.all(AppCorner.alert),
+    final insets = MediaQuery.viewInsetsOf(context);
+    return Padding(
+      padding: EdgeInsets.fromLTRB(
+        24 + insets.left,
+        24 + insets.top,
+        24 + insets.right,
+        24 + insets.bottom,
       ),
-      child: Column(
-        mainAxisSize: MainAxisSize.min,
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
-          Padding(
-            padding: const EdgeInsets.fromLTRB(22, 20, 22, 8),
+      child: Align(
+        alignment: Alignment.center,
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: 448, maxHeight: 500),
+          child: Container(
+            key: const Key('option-picker-dialog'),
+            width: 448,
+            clipBehavior: Clip.antiAlias,
+            decoration: ShapeDecoration(
+              color: SurfaceLevel.floatingOf(scheme).colorOf(scheme),
+              shape: AppShape.all(AppCorner.alert),
+            ),
             child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
               mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
-                Text(
-                  title,
-                  style: AppTextStyle.headline
-                      .of(context, emphasized: true)
-                      .copyWith(color: scheme.onSurface),
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(22, 20, 22, 8),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Text(
+                        title,
+                        style: AppTextStyle.headline
+                            .of(context, emphasized: true)
+                            .copyWith(color: scheme.onSurface),
+                      ),
+                      if (subtitle != null)
+                        Padding(
+                          padding: const EdgeInsets.only(top: 4),
+                          child: Text(
+                            subtitle,
+                            style: AppTextStyle.footnote
+                                .of(context)
+                                .copyWith(color: scheme.onSurfaceVariant),
+                          ),
+                        ),
+                    ],
+                  ),
                 ),
-                if (subtitle != null)
-                  Padding(
-                    padding: const EdgeInsets.only(top: 4),
-                    child: Text(
-                      subtitle,
-                      style: AppTextStyle.footnote
-                          .of(context)
-                          .copyWith(color: scheme.onSurfaceVariant),
+                Flexible(
+                  child: SingleChildScrollView(
+                    padding: const EdgeInsets.fromLTRB(10, 4, 10, 12),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: [
+                        for (final option in options)
+                          _OptionTile(
+                            option: option,
+                            selected: option.value == selectedValue,
+                            onTap: option.enabled
+                                ? () => Navigator.of(context).pop(option.value)
+                                : null,
+                          ),
+                      ],
                     ),
                   ),
+                ),
               ],
             ),
           ),
-          Flexible(
-            child: SingleChildScrollView(
-              padding: const EdgeInsets.fromLTRB(10, 4, 10, 12),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.stretch,
-                children: [
-                  for (final option in options)
-                    _OptionTile(
-                      option: option,
-                      selected: option.value == selectedValue,
-                      onTap: option.enabled
-                          ? () => Navigator.of(context).pop(option.value)
-                          : null,
-                    ),
-                ],
-              ),
-            ),
-          ),
-        ],
+        ),
       ),
     );
   }

@@ -590,6 +590,94 @@ func TestManagerStartStatusPrefsLoginPingLogoutStop(t *testing.T) {
 	}
 }
 
+func TestManagerLogoutRestoresConfiguredHostname(t *testing.T) {
+	cfg := config.Default()
+	cfg.InterfaceName = "Ethernet"
+	cfg.Hostname = "config-host"
+	cfg.AuthKey = "tskey-secret"
+
+	local := &fakeLocalClient{status: runningStatus()}
+	m, store := testManager(t, cfg, local, nil, nil, nil, 0)
+	ctx := context.Background()
+
+	if err := m.Start(ctx); err != nil {
+		t.Fatalf("Start() = %v", err)
+	}
+	editsAfterStart := local.editCount()
+	if err := m.Logout(ctx); err != nil {
+		t.Fatalf("Logout() = %v", err)
+	}
+	if local.editCount() != editsAfterStart+1 {
+		t.Fatalf("EditPrefs calls after Logout = %d, want %d", local.editCount(), editsAfterStart+1)
+	}
+	lastEdit := local.lastEdit()
+	if !lastEdit.HostnameSet || lastEdit.Hostname != cfg.Hostname {
+		t.Fatalf("logout hostname edit = %+v, want HostnameSet=true Hostname=%q", lastEdit, cfg.Hostname)
+	}
+	if store.Current().AuthKey != "" {
+		t.Fatalf("in-memory authKey after logout = %q, want empty", store.Current().AuthKey)
+	}
+}
+
+func TestManagerLogoutHostnameEdgeCases(t *testing.T) {
+	t.Run("empty hostname skips restore edit", func(t *testing.T) {
+		cfg := config.Default()
+		cfg.InterfaceName = "Ethernet"
+		cfg.AuthKey = "tskey-secret"
+
+		local := &fakeLocalClient{status: runningStatus()}
+		m, store := testManager(t, cfg, local, nil, nil, nil, 0)
+		ctx := context.Background()
+
+		if err := m.Start(ctx); err != nil {
+			t.Fatalf("Start() = %v", err)
+		}
+		editsAfterStart := local.editCount()
+		if err := m.Logout(ctx); err != nil {
+			t.Fatalf("Logout() = %v", err)
+		}
+		if local.editCount() != editsAfterStart {
+			t.Fatalf("EditPrefs calls after Logout = %d, want %d", local.editCount(), editsAfterStart)
+		}
+		if store.Current().AuthKey != "" {
+			t.Fatalf("in-memory authKey after logout = %q, want empty", store.Current().AuthKey)
+		}
+	})
+
+	t.Run("hostname edit failure still clears auth key", func(t *testing.T) {
+		cfg := config.Default()
+		cfg.InterfaceName = "Ethernet"
+		cfg.Hostname = "config-host"
+		cfg.AuthKey = "tskey-secret"
+
+		local := &fakeLocalClient{status: runningStatus()}
+		m, store := testManager(t, cfg, local, nil, nil, nil, 0)
+		ctx := context.Background()
+
+		if err := m.Start(ctx); err != nil {
+			t.Fatalf("Start() = %v", err)
+		}
+		local.mu.Lock()
+		local.editErr = errors.New("edit denied")
+		local.mu.Unlock()
+
+		err := m.Logout(ctx)
+		if err == nil || !strings.Contains(err.Error(), "restore hostname") {
+			t.Fatalf("Logout() error = %v, want hostname restore failure", err)
+		}
+		if store.Current().AuthKey != "" {
+			t.Fatalf("in-memory authKey after logout = %q, want empty", store.Current().AuthKey)
+		}
+		onDisk, loadErr := config.Load(store.Path())
+		if loadErr != nil {
+			t.Fatal(loadErr)
+		}
+		if onDisk.AuthKey != "" {
+			t.Fatalf("disk authKey after logout = %q, want empty", onDisk.AuthKey)
+		}
+	})
+}
+
 func TestManagerNeedsLoginAndApprovalStates(t *testing.T) {
 	for _, test := range []struct {
 		backendState string

@@ -135,12 +135,6 @@ class PreferencesNotifier extends Notifier<AppPreferences> {
     state = next;
   }
 
-  Future<void> setAutoOpenAuthUrl(bool value) async {
-    final next = state.copyWith(autoOpenAuthUrl: value);
-    await _store.save(next);
-    state = next;
-  }
-
   Future<void> setWindowGeometry(WindowGeometry geometry) async {
     final next = state.copyWith(windowGeometry: geometry);
     state = next;

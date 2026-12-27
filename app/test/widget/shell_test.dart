@@ -1,9 +1,11 @@
 import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:prism_ui/prism_ui.dart' show Card;
 import 'package:tailnet/src/core/sidecar.dart';
 import 'package:tailnet/src/desktop/tray_controller.dart';
 import 'package:tailnet/src/models/models.dart';
 import 'package:tailnet/src/state/providers.dart';
+import 'package:tailnet/src/ui/widgets/common.dart' show PageHeader;
 
 import '../support/fake_tailnet_api.dart';
 import '../support/test_app.dart';
@@ -306,5 +308,54 @@ void main() {
     await tester.ensureVisible(find.byKey(const Key('settings-open-logs')));
     await tester.pumpAndSettle();
     expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('all pages align cards and titles to 16px page margins', (
+    tester,
+  ) async {
+    await pumpTailnetApp(tester, size: const Size(1240, 1800));
+    for (final page in [
+      (key: 'status-page', title: '状态', nav: null),
+      (key: 'devices-page', title: '设备', nav: 'nav-devices'),
+      (key: 'settings-page', title: '设置', nav: 'nav-settings'),
+    ]) {
+      final nav = page.nav;
+      if (nav != null) {
+        await tester.tap(find.byKey(Key(nav)));
+        await tester.pumpAndSettle();
+      }
+      final pageFinder = find.byKey(Key(page.key));
+      final pageRect = tester.getRect(pageFinder);
+      final titleRect = tester.getRect(
+        find.descendant(
+          of: find.byType(PageHeader),
+          matching: find.text(page.title),
+        ),
+      );
+      expect(
+        titleRect.left - pageRect.left,
+        closeTo(16, 0.01),
+        reason: '${page.key} title margin',
+      );
+      final cards = find.descendant(
+        of: pageFinder,
+        matching: find.byType(Card),
+      );
+      final count = cards.evaluate().length;
+      expect(count, greaterThan(0), reason: '${page.key} cards');
+      for (var index = 0; index < count; index++) {
+        final rect = tester.getRect(cards.at(index));
+        expect(
+          rect.left - pageRect.left,
+          closeTo(16, 0.01),
+          reason: '${page.key} card $index left margin',
+        );
+        expect(
+          pageRect.right - rect.right,
+          closeTo(16, 0.01),
+          reason: '${page.key} card $index right margin',
+        );
+      }
+    }
   });
 }

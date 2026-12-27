@@ -1,12 +1,9 @@
-import 'dart:async';
-
 import 'package:flutter/widgets.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:prism_ui/icons/icons.dart';
 import 'package:prism_ui/prism_ui.dart';
 import 'package:tailnet/src/models/models.dart';
 import 'package:tailnet/src/state/app_state.dart';
-import 'package:tailnet/src/state/preferences_controller.dart';
 import 'package:tailnet/src/state/providers.dart';
 import 'package:tailnet/src/state/tailnet_controller.dart';
 import 'package:tailnet/src/ui/glyphs.dart';
@@ -21,29 +18,7 @@ class StatusPage extends ConsumerStatefulWidget {
 
 class _StatusPageState extends ConsumerState<StatusPage> {
   bool _busy = false;
-  bool _autoOpenBusy = false;
   String? _actionError;
-
-  Future<void> _setAutoOpenAuthUrl(bool value) async {
-    if (_autoOpenBusy) {
-      return;
-    }
-    setState(() {
-      _autoOpenBusy = true;
-      _actionError = null;
-    });
-    try {
-      await ref.read(preferencesProvider.notifier).setAutoOpenAuthUrl(value);
-    } catch (error) {
-      if (mounted) {
-        setState(() => _actionError = '保存自动打开设置失败：${errorTextOf(error)}');
-      }
-    } finally {
-      if (mounted) {
-        setState(() => _autoOpenBusy = false);
-      }
-    }
-  }
 
   Future<void> _run(Future<void> Function() action) async {
     if (_busy) {
@@ -121,7 +96,6 @@ class _StatusPageState extends ConsumerState<StatusPage> {
   @override
   Widget build(BuildContext context) {
     final state = ref.watch(tailnetControllerProvider);
-    final preferences = ref.watch(preferencesProvider);
     final status = state.status;
     final config = status?.config ?? state.settings?.config;
     final scheme = context.colorScheme;
@@ -152,7 +126,7 @@ class _StatusPageState extends ConsumerState<StatusPage> {
 
     return SingleChildScrollView(
       key: const Key('status-page'),
-      padding: const EdgeInsets.only(bottom: 28),
+      padding: pagePadding,
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
@@ -172,7 +146,7 @@ class _StatusPageState extends ConsumerState<StatusPage> {
           ),
           if (!state.hasInterface && state.isReady)
             Padding(
-              padding: const EdgeInsets.fromLTRB(16, 12, 16, 0),
+              padding: const EdgeInsets.only(top: 12),
               child: NoticeBanner(
                 key: const Key('status-onboarding'),
                 level: NoticeLevel.warning,
@@ -189,7 +163,7 @@ class _StatusPageState extends ConsumerState<StatusPage> {
             ),
           if (_actionError != null)
             Padding(
-              padding: const EdgeInsets.fromLTRB(16, 12, 16, 0),
+              padding: const EdgeInsets.only(top: 12),
               child: NoticeBanner(
                 key: const Key('status-action-error'),
                 level: NoticeLevel.error,
@@ -197,7 +171,7 @@ class _StatusPageState extends ConsumerState<StatusPage> {
               ),
             ),
           Padding(
-            padding: const EdgeInsets.fromLTRB(16, 12, 16, 0),
+            padding: const EdgeInsets.only(top: 12),
             child: _StatusOverviewCard(
               state: state,
               busy: _busy,
@@ -212,7 +186,7 @@ class _StatusPageState extends ConsumerState<StatusPage> {
           ),
           if (coreState == CoreState.needsApproval)
             Padding(
-              padding: const EdgeInsets.fromLTRB(16, 12, 16, 0),
+              padding: const EdgeInsets.only(top: 12),
               child: NoticeBanner(
                 key: const Key('status-approval-guidance'),
                 level: NoticeLevel.warning,
@@ -272,27 +246,6 @@ class _StatusPageState extends ConsumerState<StatusPage> {
                       ),
                     ],
                   ),
-                ),
-                DecorationListItem(
-                  leading: GlyphIcon(
-                    AppGlyphs.openExternal,
-                    color: scheme.onSurfaceVariant,
-                  ),
-                  title: const Text('新登录链接自动打开'),
-                  subtitle: const Text('同一登录地址只自动打开一次，可随时关闭'),
-                  trailing: _autoOpenBusy
-                      ? Padding(
-                          padding: const EdgeInsets.symmetric(horizontal: 12),
-                          child: ActivityIndicator(
-                            size: 16,
-                            color: scheme.primary,
-                          ),
-                        )
-                      : Switch(
-                          key: const Key('status-auto-open-auth'),
-                          value: preferences.autoOpenAuthUrl,
-                          onChanged: _setAutoOpenAuthUrl,
-                        ),
                 ),
               ],
             ),

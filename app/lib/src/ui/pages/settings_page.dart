@@ -609,14 +609,6 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
     );
   }
 
-  Future<void> _toggleAutoOpenAuthUrl(bool value) {
-    return _runPreferenceAction(
-      'auto-open-auth',
-      () => ref.read(preferencesProvider.notifier).setAutoOpenAuthUrl(value),
-      value ? '已开启自动打开登录链接' : '已关闭自动打开登录链接',
-    );
-  }
-
   Future<void> _openDirectory(String key, String path, String label) async {
     if (path.trim().isEmpty) {
       setState(() => _feedback = _Feedback.error('$label路径为空'));
@@ -683,13 +675,12 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
     final draftRules = _draftForwards;
     final launchingBusy = _busyActions.contains('launch-at-login');
     final minimizedBusy = _busyActions.contains('start-minimized');
-    final autoOpenBusy = _busyActions.contains('auto-open-auth');
     final logsBusy = _busyActions.contains('open-logs');
     final configBusy = _busyActions.contains('open-config');
 
     return SingleChildScrollView(
       key: const Key('settings-page'),
-      padding: const EdgeInsets.only(bottom: 28),
+      padding: pagePadding,
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
@@ -710,7 +701,7 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
           ),
           if (_interfaceName.trim().isEmpty)
             Padding(
-              padding: const EdgeInsets.fromLTRB(16, 12, 16, 0),
+              padding: const EdgeInsets.only(top: 12),
               child: NoticeBanner(
                 key: const Key('settings-interface-warning'),
                 level: NoticeLevel.warning,
@@ -720,7 +711,7 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
             ),
           if (_feedback != null)
             Padding(
-              padding: const EdgeInsets.fromLTRB(16, 12, 16, 0),
+              padding: const EdgeInsets.only(top: 12),
               child: NoticeBanner(
                 key: const Key('settings-feedback'),
                 level: _feedback!.level,
@@ -1291,34 +1282,6 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
                   ],
                 ),
               ),
-              _FormRow(
-                leading: GlyphIcon(
-                  AppGlyphs.openExternal,
-                  color: scheme.onSurfaceVariant,
-                ),
-                title: const Text('自动打开登录链接'),
-                subtitle: const Text('新登录地址出现时自动用浏览器打开一次，避免重复打开'),
-                trailing: Row(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    if (autoOpenBusy)
-                      Padding(
-                        padding: const EdgeInsets.symmetric(horizontal: 6),
-                        child: ActivityIndicator(
-                          size: 16,
-                          color: scheme.primary,
-                        ),
-                      ),
-                    Switch(
-                      key: const Key('settings-auto-open-auth'),
-                      value: preferences.autoOpenAuthUrl,
-                      onChanged: _saving || autoOpenBusy
-                          ? null
-                          : (value) => unawaited(_toggleAutoOpenAuthUrl(value)),
-                    ),
-                  ],
-                ),
-              ),
             ],
             footer: '窗口位置与大小会自动记录；恢复时会校验并限制在当前显示器的工作区内。',
           ),
@@ -1460,7 +1423,7 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
             footer: '数据目录默认位于 %APPDATA%\\tailnet，状态目录默认位于其下的 state 子目录。',
           ),
           Padding(
-            padding: const EdgeInsets.fromLTRB(16, 16, 16, 0),
+            padding: const EdgeInsets.only(top: 16),
             child: Row(
               mainAxisAlignment: MainAxisAlignment.end,
               children: [

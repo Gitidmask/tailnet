@@ -224,6 +224,76 @@ void main() {
       );
     });
 
+    test('relayCityLabel maps DERP codes to Chinese and avoids peer relay', () {
+      expect(relayCityLabel(relay: 'nyc', relayName: 'New York'), '纽约');
+      expect(relayCityLabel(relay: 'sfo', relayName: 'San Francisco'), '旧金山');
+      expect(relayCityLabel(relay: 'tyo', relayName: 'Tokyo'), '东京');
+      expect(relayCityLabel(relay: 'xyz', relayName: 'Custom'), 'Custom');
+      expect(relayCityLabel(relay: 'xyz'), '');
+      expect(
+        relayCityLabel(
+          relay: 'sfo',
+          relayName: 'San Francisco',
+          peerRelay: '203.0.113.2:40000:vni:1',
+        ),
+        '',
+      );
+    });
+
+    test(
+      'formatPeerConnection merges mode, latency and Chinese relay city',
+      () {
+        const relayPeer = Peer(
+          hostname: 'relay-peer',
+          online: true,
+          direct: false,
+          relay: 'sfo',
+          relayName: 'San Francisco',
+        );
+        const directPeer = Peer(
+          hostname: 'direct-peer',
+          online: true,
+          direct: true,
+        );
+        expect(formatPeerConnection(relayPeer), '中继 · 旧金山');
+        expect(formatPeerConnection(directPeer), '直连');
+        expect(
+          formatPeerConnection(
+            relayPeer,
+            ping: const PingResult(
+              latencyMs: 384,
+              direct: false,
+              relay: 'sfo',
+              relayName: 'San Francisco',
+            ),
+          ),
+          '中继 · 384ms 旧金山',
+        );
+        expect(
+          formatPeerConnection(
+            relayPeer,
+            ping: const PingResult(latencyMs: 12, direct: true),
+          ),
+          '直连 · 12ms',
+        );
+        expect(
+          formatPeerConnection(
+            relayPeer,
+            ping: const PingResult(
+              latencyMs: 30,
+              direct: false,
+              peerRelay: '203.0.113.2:40000:vni:1',
+            ),
+          ),
+          '中继 · 30ms',
+        );
+        expect(
+          formatPeerConnection(const Peer(online: true, active: true)),
+          '在线 · 活跃',
+        );
+      },
+    );
+
     test('buildHealthSummary uses health then status fallbacks', () {
       final status = CoreStatus.fromJson({
         'state': 'running',

@@ -237,11 +237,11 @@ HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Run
       const prefs = AppPreferences(
         launchAtLogin: true,
         startMinimized: true,
-        autoOpenAuthUrl: false,
         windowGeometry: WindowGeometry(x: 10, y: 20, width: 1000, height: 700),
       );
       final parsed = AppPreferences.fromJson(prefs.toJson());
       expect(parsed, prefs);
+      expect(parsed.toJson().containsKey('autoOpenAuthUrl'), isFalse);
       expect(parsed.toJson()['windowGeometry'], {
         'x': 10.0,
         'y': 20.0,
@@ -252,13 +252,13 @@ HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Run
       final defaults = AppPreferences.fromJson({
         'launchAtLogin': 'yes',
         'startMinimized': 1,
-        'autoOpenAuthUrl': 'no',
+        'autoOpenAuthUrl': true,
         'windowGeometry': {'x': 0, 'y': 0, 'width': -1, 'height': 10},
       });
       expect(defaults.launchAtLogin, isFalse);
       expect(defaults.startMinimized, isFalse);
-      expect(defaults.autoOpenAuthUrl, isTrue);
       expect(defaults.windowGeometry, isNull);
+      expect(defaults.toJson().containsKey('autoOpenAuthUrl'), isFalse);
     });
 
     test(
@@ -272,10 +272,7 @@ HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Run
         });
         final store = FilePreferencesStore(dir.path);
         expect(await store.load(), const AppPreferences());
-        const prefs = AppPreferences(
-          startMinimized: true,
-          autoOpenAuthUrl: false,
-        );
+        const prefs = AppPreferences(startMinimized: true);
         await store.save(prefs);
         expect(await store.load(), prefs);
         expect(await store.file.exists(), isTrue);
@@ -309,14 +306,12 @@ HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Run
       expect(store.value.launchAtLogin, isTrue);
 
       await notifier.setStartMinimized(true);
-      await notifier.setAutoOpenAuthUrl(false);
       const geometry = WindowGeometry(x: 1, y: 2, width: 1000, height: 700);
       await notifier.setWindowGeometry(geometry);
       final state = container.read(preferencesProvider);
       expect(state.startMinimized, isTrue);
-      expect(state.autoOpenAuthUrl, isFalse);
       expect(state.windowGeometry, geometry);
-      expect(store.saveCalls, 4);
+      expect(store.saveCalls, 3);
     });
 
     test(

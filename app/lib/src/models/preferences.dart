@@ -93,7 +93,6 @@ class AppPreferences {
   const AppPreferences({
     this.launchAtLogin = false,
     this.startMinimized = false,
-    this.autoOpenAuthUrl = true,
     this.windowGeometry,
   });
 
@@ -101,33 +100,28 @@ class AppPreferences {
     return AppPreferences(
       launchAtLogin: boolValue(json['launchAtLogin']),
       startMinimized: boolValue(json['startMinimized']),
-      autoOpenAuthUrl: boolValue(json['autoOpenAuthUrl'], true),
       windowGeometry: WindowGeometry.tryFromJson(json['windowGeometry']),
     );
   }
 
   final bool launchAtLogin;
   final bool startMinimized;
-  final bool autoOpenAuthUrl;
   final WindowGeometry? windowGeometry;
 
   Map<String, Object?> toJson() => {
     'launchAtLogin': launchAtLogin,
     'startMinimized': startMinimized,
-    'autoOpenAuthUrl': autoOpenAuthUrl,
     if (windowGeometry != null) 'windowGeometry': windowGeometry!.toJson(),
   };
 
   AppPreferences copyWith({
     bool? launchAtLogin,
     bool? startMinimized,
-    bool? autoOpenAuthUrl,
     Object? windowGeometry = _unset,
   }) {
     return AppPreferences(
       launchAtLogin: launchAtLogin ?? this.launchAtLogin,
       startMinimized: startMinimized ?? this.startMinimized,
-      autoOpenAuthUrl: autoOpenAuthUrl ?? this.autoOpenAuthUrl,
       windowGeometry: identical(windowGeometry, _unset)
           ? this.windowGeometry
           : windowGeometry as WindowGeometry?,
@@ -140,15 +134,10 @@ class AppPreferences {
         other is AppPreferences &&
             other.launchAtLogin == launchAtLogin &&
             other.startMinimized == startMinimized &&
-            other.autoOpenAuthUrl == autoOpenAuthUrl &&
             other.windowGeometry == windowGeometry;
   }
 
   @override
-  int get hashCode => Object.hash(
-    launchAtLogin,
-    startMinimized,
-    autoOpenAuthUrl,
-    windowGeometry,
-  );
+  int get hashCode =>
+      Object.hash(launchAtLogin, startMinimized, windowGeometry);
 }

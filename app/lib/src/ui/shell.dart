@@ -6,9 +6,8 @@ import 'package:prism_ui/prism_ui.dart';
 import 'package:tailnet/src/desktop/desktop_scope.dart';
 import 'package:tailnet/src/desktop/tray_controller.dart';
 import 'package:tailnet/src/desktop/window_controller.dart';
-import 'package:tailnet/src/models/models.dart';
+import 'package:tailnet/src/models/core_status.dart';
 import 'package:tailnet/src/state/app_state.dart';
-import 'package:tailnet/src/state/preferences_controller.dart';
 import 'package:tailnet/src/state/providers.dart';
 import 'package:tailnet/src/state/tailnet_controller.dart';
 import 'package:tailnet/src/ui/pages/devices_page.dart';
@@ -28,8 +27,6 @@ class AppRoot extends ConsumerStatefulWidget {
 
 class _AppRootState extends ConsumerState<AppRoot> {
   TrayPresentation? _lastPresentation;
-  String? _pendingAuthUrl;
-  String? _autoOpenedUrl;
 
   @override
   void initState() {
@@ -40,59 +37,7 @@ class _AppRootState extends ConsumerState<AppRoot> {
       }
       final state = ref.read(tailnetControllerProvider);
       _syncTray(state, DesktopScope.maybeOf(context)?.tray);
-      _syncAutoOpen(state);
     });
-  }
-
-  void _syncAutoOpen(AppState state) {
-    if (!mounted) {
-      return;
-    }
-    final status = state.status;
-    final url =
-        state.phase == AppPhase.ready && status?.state == CoreState.needsLogin
-        ? (status?.authUrl.trim() ?? '')
-        : '';
-    if (url.isEmpty) {
-      _pendingAuthUrl = null;
-      _autoOpenedUrl = null;
-      return;
-    }
-    if (_pendingAuthUrl != url) {
-      _pendingAuthUrl = url;
-      _autoOpenedUrl = null;
-    }
-    if (!ref.read(preferencesProvider).autoOpenAuthUrl ||
-        _autoOpenedUrl == url) {
-      return;
-    }
-    _autoOpenedUrl = url;
-    unawaited(_openAuthUrl(url));
-  }
-
-  Future<void> _openAuthUrl(String url) async {
-    final uri = Uri.tryParse(url.trim());
-    if (uri == null) {
-      _showAuthError('登录地址无效：$url');
-      return;
-    }
-    try {
-      final opened = await ref.read(urlOpenerProvider)(uri);
-      if (!opened && mounted) {
-        _showAuthError('无法打开登录地址：$url');
-      }
-    } catch (error) {
-      if (mounted) {
-        _showAuthError('无法打开登录地址：${errorTextOf(error)}');
-      }
-    }
-  }
-
-  void _showAuthError(String message) {
-    if (!mounted) {
-      return;
-    }
-    BannerHost.maybeOf(context)?.show(message, level: BannerLevel.error);
   }
 
   void _syncTray(AppState state, TrayController? tray) {
@@ -125,10 +70,6 @@ class _AppRootState extends ConsumerState<AppRoot> {
     );
     ref.listen<AppState>(tailnetControllerProvider, (previous, next) {
       _syncTray(next, desktop?.tray);
-      _syncAutoOpen(next);
-    });
-    ref.listen<AppPreferences>(preferencesProvider, (previous, next) {
-      _syncAutoOpen(ref.read(tailnetControllerProvider));
     });
 
     return switch (state.phase) {

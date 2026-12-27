@@ -40,6 +40,9 @@ class DevicesPage extends ConsumerStatefulWidget {
 
 class _DevicesPageState extends ConsumerState<DevicesPage> {
   static const int _pingAllConcurrency = 3;
+  static const int _autoPingConcurrency = 3;
+  static const Duration _autoPingInterval = Duration(seconds: 25);
+  static const Duration _autoPingTimeout = Duration(seconds: 3);
 
   final Map<String, _PingState> _pings = {};
   final Set<String> _exitBusy = {};
@@ -52,9 +55,23 @@ class _DevicesPageState extends ConsumerState<DevicesPage> {
   int _pingAllGeneration = 0;
   String? _pingAllSummary;
   bool _refreshing = false;
+  Timer? _autoPingTimer;
+  int _autoPingGeneration = 0;
+  bool _autoPingRunning = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _autoPingTimer = Timer.periodic(_autoPingInterval, (_) {
+      unawaited(_autoPingOnlinePeers());
+    });
+  }
 
   @override
   void dispose() {
+    _autoPingTimer?.cancel();
+    _autoPingTimer = null;
+    _autoPingGeneration++;
     _manualExitNode.dispose();
     super.dispose();
   }
@@ -67,6 +84,7 @@ class _DevicesPageState extends ConsumerState<DevicesPage> {
         _pingAllRunning) {
       return;
     }
+    _autoPingGeneration++;
     setState(() {
       _actionError = null;
       _pings[address] = const _PingPending();
@@ -112,6 +130,7 @@ class _DevicesPageState extends ConsumerState<DevicesPage> {
     if (_pingAllRunning) {
       return;
     }
+    _autoPingGeneration++;
     final targets = <Peer>[];
     final seen = <String>{};
     for (final peer in online) {
@@ -199,6 +218,80 @@ class _DevicesPageState extends ConsumerState<DevicesPage> {
         _pings.remove(key);
       }
     });
+  }
+
+  Future<void> _autoPingOnlinePeers() async {
+    if (!mounted || _autoPingRunning || _pingAllRunning) {
+      return;
+    }
+    final status = ref.read(tailnetControllerProvider).status;
+    if (status == null || !status.online) {
+      return;
+    }
+    final targets = <Peer>[];
+    final seen = <String>{};
+    for (final peer in status.peers) {
+      if (!peer.online) {
+        continue;
+      }
+      final address = peer.primaryAddress?.trim() ?? '';
+      if (address.isEmpty ||
+          !seen.add(address) ||
+          _pings[address] is _PingPending) {
+        continue;
+      }
+      targets.add(peer);
+    }
+    if (targets.isEmpty) {
+      return;
+    }
+
+    _autoPingRunning = true;
+    final generation = ++_autoPingGeneration;
+    var nextIndex = 0;
+    Future<void> worker() async {
+      while (true) {
+        if (!mounted ||
+            generation != _autoPingGeneration ||
+            _pingAllRunning ||
+            nextIndex >= targets.length) {
+          return;
+        }
+        final address = targets[nextIndex++].primaryAddress!.trim();
+        try {
+          final result = await ref
+              .read(tailnetControllerProvider.notifier)
+              .ping(address)
+              .timeout(_autoPingTimeout);
+          if (!mounted ||
+              generation != _autoPingGeneration ||
+              _pingAllRunning ||
+              _pings[address] is _PingPending) {
+            continue;
+          }
+          setState(() => _pings[address] = _PingSuccess(result));
+        } catch (_) {
+          if (!mounted ||
+              generation != _autoPingGeneration ||
+              _pingAllRunning ||
+              _pings[address] is _PingPending) {
+            continue;
+          }
+          if (_pings.containsKey(address)) {
+            setState(() => _pings.remove(address));
+          }
+        }
+      }
+    }
+
+    try {
+      final workerCount = math.min(_autoPingConcurrency, targets.length);
+      await Future.wait([
+        for (var index = 0; index < workerCount; index++) worker(),
+      ]);
+    } finally {
+      _autoPingRunning = false;
+    }
   }
 
   Future<void> _setExitNode(String value, String busyKey) async {
@@ -317,7 +410,7 @@ class _DevicesPageState extends ConsumerState<DevicesPage> {
 
     return SingleChildScrollView(
       key: const Key('devices-page'),
-      padding: const EdgeInsets.only(bottom: 28),
+      padding: pagePadding,
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
@@ -369,7 +462,7 @@ class _DevicesPageState extends ConsumerState<DevicesPage> {
           ),
           if (_pingAllSummary != null)
             Padding(
-              padding: const EdgeInsets.fromLTRB(20, 8, 20, 0),
+              padding: const EdgeInsets.only(top: 8),
               child: Text(
                 _pingAllSummary!,
                 key: const Key('devices-ping-all-summary'),
@@ -380,7 +473,7 @@ class _DevicesPageState extends ConsumerState<DevicesPage> {
             ),
           if (_actionError != null)
             Padding(
-              padding: const EdgeInsets.fromLTRB(16, 12, 16, 0),
+              padding: const EdgeInsets.only(top: 12),
               child: NoticeBanner(
                 key: const Key('devices-error-banner'),
                 level: NoticeLevel.error,
@@ -388,7 +481,7 @@ class _DevicesPageState extends ConsumerState<DevicesPage> {
               ),
             ),
           Padding(
-            padding: const EdgeInsets.fromLTRB(16, 12, 16, 0),
+            padding: const EdgeInsets.only(top: 12),
             child: _ExitNodeCard(
               exitNode: exitNode,
               busy: _exitBusy.isNotEmpty,
@@ -479,141 +572,100 @@ class _DevicesPageState extends ConsumerState<DevicesPage> {
     final keyName = hostname.isNotEmpty ? hostname : (address ?? 'unknown');
     final os = osLabel(peer.os);
     final pingState = address == null ? null : _pings[address];
-    final relay = peer.relayLabel;
-    final connectionText = peer.direct
-        ? '直连'
-        : relay.isNotEmpty
-        ? '中继 · $relay'
-        : (peer.active ? '在线 · 活跃' : '在线');
-    final connectionColor = peer.direct
+    final pingResult = pingState is _PingSuccess ? pingState.result : null;
+    final connectionText = formatPeerConnection(peer, ping: pingResult);
+    final directConnection = pingResult?.direct ?? peer.direct;
+    final relayConnection =
+        !directConnection &&
+        (peer.hasRelay || (pingResult != null && !pingResult.direct));
+    final connectionColor = !peer.online
+        ? scheme.onSurfaceVariant
+        : directConnection
         ? scheme.success
-        : relay.isNotEmpty
+        : relayConnection
         ? scheme.warning
         : scheme.onSurfaceVariant;
+    final connectionKey = address == null
+        ? null
+        : peer.online
+        ? Key('peer-connection-$address')
+        : Key('peer-offline-$address');
     final exitBusy = _exitBusy.contains(keyName);
     final exitValue = hostname.isNotEmpty ? hostname : (address ?? '');
+    final pingPending = peer.online && pingState is _PingPending;
+
+    final title = Row(
+      children: [
+        Flexible(
+          child: Text(
+            displayName,
+            key: Key('peer-name-$keyName'),
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+          ),
+        ),
+        if (os.isNotEmpty) ...[
+          const SizedBox(width: 6),
+          Text(
+            '·',
+            style: AppTextStyle.footnote
+                .of(context)
+                .copyWith(color: scheme.onSurfaceVariant),
+          ),
+          const SizedBox(width: 6),
+          Text(
+            os,
+            style: AppTextStyle.footnote
+                .of(context)
+                .copyWith(color: scheme.onSurfaceVariant),
+          ),
+        ],
+      ],
+    );
+
+    final connectionRow = Row(
+      children: [
+        Expanded(
+          child: Text(
+            connectionText,
+            key: connectionKey,
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: AppTextStyle.caption1
+                .of(context, emphasized: true)
+                .copyWith(color: connectionColor),
+          ),
+        ),
+        if (pingPending) ...[
+          const SizedBox(width: 6),
+          ActivityIndicator(size: 12, color: scheme.primary),
+          const SizedBox(width: 4),
+          Text(
+            '测速中…',
+            key: address == null ? null : Key('peer-ping-pending-$address'),
+            maxLines: 1,
+            style: AppTextStyle.caption1
+                .of(context)
+                .copyWith(color: scheme.onSurfaceVariant),
+          ),
+        ],
+        if (isExit) ...[
+          const SizedBox(width: 8),
+          StatusBadge(
+            label: '当前出口节点',
+            color: scheme.primary,
+            glyph: AppGlyphs.shuffle,
+          ),
+        ],
+      ],
+    );
 
     final subtitle = Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       mainAxisSize: MainAxisSize.min,
       children: [
-        if (os.isNotEmpty) Text(os),
-        if (peer.online)
-          Padding(
-            padding: const EdgeInsets.only(top: 4),
-            child: Text(
-              connectionText,
-              key: address == null ? null : Key('peer-connection-$address'),
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-              style: AppTextStyle.caption1
-                  .of(context, emphasized: true)
-                  .copyWith(color: connectionColor),
-            ),
-          ),
-        if (isExit)
-          Padding(
-            padding: const EdgeInsets.only(top: 4),
-            child: StatusBadge(
-              label: '当前出口节点',
-              color: scheme.primary,
-              glyph: AppGlyphs.shuffle,
-            ),
-          ),
-        for (final item in peer.addresses)
-          Padding(
-            padding: const EdgeInsets.only(top: 2),
-            child: Row(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                Flexible(
-                  child: Text(
-                    item,
-                    key: Key('peer-address-$item'),
-                    overflow: TextOverflow.ellipsis,
-                    style: AppTextStyle.footnote
-                        .of(context)
-                        .copyWith(
-                          color: scheme.onSurfaceVariant,
-                          fontFeatures: const [FontFeature.tabularFigures()],
-                        ),
-                  ),
-                ),
-                const SizedBox(width: 2),
-                CopyButton(
-                  key: Key('peer-copy-$item'),
-                  text: item,
-                  tooltip: '复制地址',
-                  message: '已复制地址',
-                  iconSize: 13,
-                ),
-              ],
-            ),
-          ),
-        if (peer.hasTraffic)
-          Padding(
-            padding: const EdgeInsets.only(top: 4),
-            child: Text(
-              '↓ ${formatBytes(peer.rxBytes)} · ↑ ${formatBytes(peer.txBytes)}',
-              key: Key('peer-traffic-$keyName'),
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-              style: AppTextStyle.caption1
-                  .of(context)
-                  .copyWith(color: scheme.onSurfaceVariant),
-            ),
-          ),
-        if (peer.lastSeen.trim().isNotEmpty)
-          Padding(
-            padding: const EdgeInsets.only(top: 2),
-            child: Text(
-              '最近活动：${formatLastSeen(peer.lastSeen)}',
-              key: Key('peer-last-seen-$keyName'),
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-              style: AppTextStyle.caption1
-                  .of(context)
-                  .copyWith(color: scheme.onSurfaceVariant),
-            ),
-          ),
-        if (pingState is _PingPending)
-          Padding(
-            padding: const EdgeInsets.only(top: 4),
-            child: Row(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                ActivityIndicator(size: 12, color: scheme.primary),
-                const SizedBox(width: 5),
-                Text(
-                  '测速中…',
-                  key: address == null
-                      ? null
-                      : Key('peer-ping-pending-$address'),
-                  style: AppTextStyle.caption1
-                      .of(context)
-                      .copyWith(color: scheme.onSurfaceVariant),
-                ),
-              ],
-            ),
-          )
-        else if (pingState is _PingSuccess)
-          Padding(
-            padding: const EdgeInsets.only(top: 4),
-            child: Text(
-              formatPingResult(pingState.result, peer: peer),
-              key: address == null ? null : Key('peer-ping-result-$address'),
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-              style: AppTextStyle.caption1
-                  .of(context, emphasized: true)
-                  .copyWith(
-                    color: pingState.result.direct
-                        ? scheme.success
-                        : scheme.warning,
-                  ),
-            ),
-          )
-        else if (pingState is _PingFailure)
+        connectionRow,
+        if (peer.online && pingState is _PingFailure)
           Padding(
             padding: const EdgeInsets.only(top: 4),
             child: Text(
@@ -624,6 +676,77 @@ class _DevicesPageState extends ConsumerState<DevicesPage> {
               style: AppTextStyle.caption1
                   .of(context)
                   .copyWith(color: scheme.error),
+            ),
+          ),
+        if (peer.addresses.isNotEmpty)
+          Padding(
+            padding: const EdgeInsets.only(top: 4),
+            child: Wrap(
+              spacing: 12,
+              runSpacing: 4,
+              crossAxisAlignment: WrapCrossAlignment.center,
+              children: [
+                for (final item in peer.addresses)
+                  Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Flexible(
+                        child: Text(
+                          item,
+                          key: Key('peer-address-$item'),
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: AppTextStyle.footnote
+                              .of(context)
+                              .copyWith(
+                                color: scheme.onSurfaceVariant,
+                                fontFeatures: const [
+                                  FontFeature.tabularFigures(),
+                                ],
+                              ),
+                        ),
+                      ),
+                      const SizedBox(width: 2),
+                      CopyButton(
+                        key: Key('peer-copy-$item'),
+                        text: item,
+                        tooltip: '复制地址',
+                        message: '已复制地址',
+                        iconSize: 13,
+                      ),
+                    ],
+                  ),
+              ],
+            ),
+          ),
+        if (peer.hasTraffic || peer.lastSeen.trim().isNotEmpty)
+          Padding(
+            padding: const EdgeInsets.only(top: 4),
+            child: Wrap(
+              spacing: 10,
+              runSpacing: 2,
+              children: [
+                if (peer.hasTraffic)
+                  Text(
+                    '↓ ${formatBytes(peer.rxBytes)} · ↑ ${formatBytes(peer.txBytes)}',
+                    key: Key('peer-traffic-$keyName'),
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: AppTextStyle.caption2
+                        .of(context)
+                        .copyWith(color: scheme.onSurfaceVariant),
+                  ),
+                if (peer.lastSeen.trim().isNotEmpty)
+                  Text(
+                    '最近活动：${formatLastSeen(peer.lastSeen)}',
+                    key: Key('peer-last-seen-$keyName'),
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: AppTextStyle.caption2
+                        .of(context)
+                        .copyWith(color: scheme.onSurfaceVariant),
+                  ),
+              ],
             ),
           ),
       ],
@@ -690,14 +813,6 @@ class _DevicesPageState extends ConsumerState<DevicesPage> {
           ],
         ],
       );
-    } else {
-      trailing = Text(
-        '离线',
-        key: address == null ? null : Key('peer-offline-$address'),
-        style: AppTextStyle.caption1
-            .of(context, emphasized: true)
-            .copyWith(color: scheme.onSurfaceVariant),
-      );
     }
 
     return DecorationListItem(
@@ -707,12 +822,7 @@ class _DevicesPageState extends ConsumerState<DevicesPage> {
         AppGlyphs.devices,
         color: peer.online ? scheme.success : scheme.onSurfaceVariant,
       ),
-      title: Text(
-        displayName,
-        key: Key('peer-name-$keyName'),
-        maxLines: 1,
-        overflow: TextOverflow.ellipsis,
-      ),
+      title: title,
       subtitle: subtitle,
       trailing: trailing,
     );

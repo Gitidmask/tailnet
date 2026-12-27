@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/metacubex/tailscale/ipn"
 	"github.com/metacubex/tailscale/ipn/ipnstate"
 	"github.com/metacubex/tailscale/tailcfg"
 
@@ -568,8 +569,18 @@ func (m *Manager) Logout(ctx context.Context) error {
 	if err := client.Logout(opCtx); err != nil {
 		return fmt.Errorf("logout: %w", err)
 	}
+	var hostnameErr error
+	if cfg := m.currentConfig(); cfg.Hostname != "" {
+		_, hostnameErr = client.EditPrefs(opCtx, &ipn.MaskedPrefs{
+			HostnameSet: true,
+			Prefs:       ipn.Prefs{Hostname: cfg.Hostname},
+		})
+	}
 	if err := m.opts.Store.ClearAuthKey(); err != nil {
 		return fmt.Errorf("logout: clear authKey: %w", err)
+	}
+	if hostnameErr != nil {
+		return fmt.Errorf("logout: restore hostname: %w", hostnameErr)
 	}
 	return nil
 }

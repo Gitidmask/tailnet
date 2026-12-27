@@ -16,7 +16,6 @@ const _peers = [
     online: true,
     active: true,
     direct: false,
-    peerRelay: 'tok',
     relay: 'nyc',
     relayName: 'New York',
     exitNodeOption: true,
@@ -81,8 +80,9 @@ void main() {
       tester
           .widget<Text>(find.byKey(const Key('peer-connection-100.64.0.2')))
           .data,
-      '中继 · New York',
+      '中继 · 纽约',
     );
+    expect(find.text('中继 · New York'), findsNothing);
     expect(find.text('中继 · nyc'), findsNothing);
     expect(
       tester
@@ -90,12 +90,69 @@ void main() {
           .data,
       '直连',
     );
-    expect(find.byKey(const Key('peer-offline-100.64.0.4')), findsOneWidget);
+    expect(
+      tester
+          .widget<Text>(find.byKey(const Key('peer-offline-100.64.0.4')))
+          .data,
+      '离线',
+    );
+    expect(find.byKey(const Key('peer-connection-100.64.0.4')), findsNothing);
     expect(find.byKey(const Key('peer-ping-100.64.0.4')), findsNothing);
+    expect(find.byKey(const Key('peer-ping-100.64.0.2')), findsOneWidget);
     expect(find.byKey(const Key('peer-exit-phone')), findsNothing);
     expect(find.text('100.64.0.3'), findsOneWidget);
     expect(find.text('fd7a:115c:a1e0::3'), findsOneWidget);
     expect(find.text('未设置'), findsOneWidget);
+  });
+
+  testWidgets(
+    'peer rows put hostname and OS together and addresses in one row',
+    (tester) async {
+      await _openDevices(tester);
+
+      final hostname = tester.getCenter(find.text('laptop'));
+      final os = tester.getCenter(find.text('Windows'));
+      expect((hostname.dy - os.dy).abs(), lessThan(1));
+
+      final connection = tester.getTopLeft(
+        find.byKey(const Key('peer-connection-100.64.0.3')),
+      );
+      final address = tester.getTopLeft(
+        find.byKey(const Key('peer-address-100.64.0.3')),
+      );
+      final ipv6 = tester.getTopLeft(
+        find.byKey(const Key('peer-address-fd7a:115c:a1e0::3')),
+      );
+      expect(hostname.dy, lessThan(connection.dy));
+      expect(connection.dy, lessThan(address.dy));
+      expect((address.dy - ipv6.dy).abs(), lessThan(1));
+    },
+  );
+
+  testWidgets('peer relay hides the DERP city', (tester) async {
+    final api = FakeTailnetApi(
+      status: testStatus(
+        peers: const [
+          Peer(
+            hostname: 'relay-peer',
+            os: 'linux',
+            online: true,
+            peerRelay: '203.0.113.2:40000:vni:1',
+            relay: 'sfo',
+            relayName: 'San Francisco',
+            addresses: ['100.64.0.9'],
+          ),
+        ],
+      ),
+    );
+    await _openDevices(tester, api: api);
+
+    expect(
+      tester
+          .widget<Text>(find.byKey(const Key('peer-connection-100.64.0.9')))
+          .data,
+      '中继',
+    );
   });
 
   testWidgets('copying a peer address uses the clipboard', (tester) async {
@@ -128,14 +185,15 @@ void main() {
     expect(api.pingCalls, ['100.64.0.2']);
     expect(
       tester
-          .widget<Text>(find.byKey(const Key('peer-ping-result-100.64.0.2')))
+          .widget<Text>(find.byKey(const Key('peer-connection-100.64.0.2')))
           .data,
-      '12 ms · 直连',
+      '直连 · 12ms',
     );
+    expect(find.byKey(const Key('peer-ping-result-100.64.0.2')), findsNothing);
     expect(find.byKey(const Key('peer-ping-pending-100.64.0.2')), findsNothing);
   });
 
-  testWidgets('relay ping resolves relayName and failures are shown', (
+  testWidgets('relay ping uses Chinese city and failures are shown', (
     tester,
   ) async {
     final api = _devicesApi();
@@ -151,9 +209,9 @@ void main() {
     await tester.pumpAndSettle();
     expect(
       tester
-          .widget<Text>(find.byKey(const Key('peer-ping-result-100.64.0.2')))
+          .widget<Text>(find.byKey(const Key('peer-connection-100.64.0.2')))
           .data,
-      '33 ms · 中继 · Tokyo',
+      '中继 · 33ms 东京',
     );
 
     for (final gate in [api.pingGate]) {
@@ -365,16 +423,16 @@ void main() {
       expect(api.maxConcurrentPingCalls, greaterThan(1));
       expect(
         tester
-            .widget<Text>(find.byKey(const Key('peer-ping-result-100.64.0.10')))
+            .widget<Text>(find.byKey(const Key('peer-connection-100.64.0.10')))
             .data,
-        '7 ms · 直连',
+        '直连 · 7ms',
       );
       expect(
         find.byKey(const Key('peer-ping-error-100.64.0.11')),
         findsOneWidget,
       );
       expect(
-        find.byKey(const Key('peer-ping-result-100.64.0.14')),
+        find.byKey(const Key('peer-connection-100.64.0.14')),
         findsOneWidget,
       );
       expect(
@@ -429,7 +487,216 @@ void main() {
     api.pingGate!.complete();
     await tester.pumpAndSettle();
     expect(api.pingCalls, hasLength(3));
-    expect(find.byKey(const Key('peer-ping-result-100.64.0.20')), findsNothing);
+    expect(
+      find.byKey(const Key('peer-ping-pending-100.64.0.20')),
+      findsNothing,
+    );
+    expect(
+      tester
+          .widget<Text>(find.byKey(const Key('peer-connection-100.64.0.20')))
+          .data,
+      '在线',
+    );
+  });
+
+  testWidgets(
+    'online peers auto-ping every 25 seconds with merged Chinese city',
+    (tester) async {
+      final api = _devicesApi()
+        ..pingResults['100.64.0.2'] = const PingResult(
+          latencyMs: 384,
+          direct: false,
+          relay: 'sfo',
+          relayName: 'San Francisco',
+        )
+        ..pingResults['100.64.0.3'] = const PingResult(
+          latencyMs: 12,
+          direct: true,
+        );
+      await _openDevices(tester, api: api);
+
+      expect(api.pingCalls, isEmpty);
+      await tester.pump(const Duration(seconds: 25));
+      await tester.pump();
+
+      expect(api.pingCalls.toSet(), {'100.64.0.2', '100.64.0.3'});
+      expect(
+        tester
+            .widget<Text>(find.byKey(const Key('peer-connection-100.64.0.2')))
+            .data,
+        '中继 · 384ms 旧金山',
+      );
+      expect(
+        tester
+            .widget<Text>(find.byKey(const Key('peer-connection-100.64.0.3')))
+            .data,
+        '直连 · 12ms',
+      );
+
+      await tester.pump(const Duration(seconds: 25));
+      await tester.pump();
+      expect(api.pingCalls, hasLength(4));
+      expect(
+        api.pingCalls.where((address) => address == '100.64.0.4'),
+        isEmpty,
+      );
+    },
+  );
+
+  testWidgets('auto ping skips peers with a pending ping', (tester) async {
+    final gate = Completer<void>();
+    final api = _devicesApi()..pingGates['100.64.0.2'] = gate;
+    await _openDevices(tester, api: api);
+
+    await tester.tap(find.byKey(const Key('peer-ping-100.64.0.2')));
+    await tester.pump();
+    expect(api.pingCalls, ['100.64.0.2']);
+
+    await tester.pump(const Duration(seconds: 25));
+    await tester.pump();
+    expect(api.pingCalls, contains('100.64.0.3'));
+    expect(
+      api.pingCalls.where((address) => address == '100.64.0.2'),
+      hasLength(1),
+    );
+
+    gate.complete();
+    await tester.pumpAndSettle();
+  });
+
+  testWidgets('ping all blocks the automatic ping tick', (tester) async {
+    final gate = Completer<void>();
+    final api = _devicesApi()..pingGate = gate;
+    await _openDevices(tester, api: api);
+
+    await tester.tap(find.byKey(const Key('devices-ping-all')));
+    await tester.pump();
+    expect(api.pingCalls, hasLength(2));
+
+    await tester.pump(const Duration(seconds: 25));
+    await tester.pump();
+    expect(api.pingCalls, hasLength(2));
+
+    gate.complete();
+    await tester.pumpAndSettle();
+  });
+
+  testWidgets('auto ping stops after leaving the devices page', (tester) async {
+    final api = _devicesApi();
+    await _openDevices(tester, api: api);
+
+    await tester.tap(find.byKey(const Key('nav-status')));
+    await tester.pumpAndSettle();
+    await tester.pump(const Duration(seconds: 25));
+    await tester.pump();
+    expect(api.pingCalls, isEmpty);
+  });
+
+  testWidgets('auto ping is skipped while the tailnet is offline', (
+    tester,
+  ) async {
+    final api = FakeTailnetApi(
+      status: testStatus(online: false, peers: _peers),
+    );
+    await _openDevices(tester, api: api);
+
+    await tester.pump(const Duration(seconds: 25));
+    await tester.pump();
+    expect(api.pingCalls, isEmpty);
+  });
+
+  testWidgets('auto ping bounds concurrency across online peers', (
+    tester,
+  ) async {
+    final peers = [
+      for (var index = 0; index < 6; index++)
+        Peer(
+          id: 'node-$index',
+          hostname: 'peer-$index',
+          online: true,
+          addresses: ['100.64.0.${index + 30}'],
+        ),
+    ];
+    final gates = [for (var index = 0; index < 6; index++) Completer<void>()];
+    final api = FakeTailnetApi(status: testStatus(peers: peers))
+      ..pingResult = const PingResult(latencyMs: 9, direct: true);
+    for (var index = 0; index < gates.length; index++) {
+      api.pingGates['100.64.0.${index + 30}'] = gates[index];
+    }
+    await _openDevices(tester, api: api, size: const Size(1240, 2200));
+
+    await tester.pump(const Duration(seconds: 25));
+    await tester.pump();
+    expect(api.pingCalls, hasLength(3));
+    expect(api.maxConcurrentPingCalls, 3);
+
+    for (var index = 0; index < 3; index++) {
+      gates[index].complete();
+    }
+    await tester.pump();
+    expect(api.pingCalls, hasLength(6));
+    expect(api.maxConcurrentPingCalls, 3);
+
+    for (var index = 3; index < gates.length; index++) {
+      gates[index].complete();
+    }
+    await tester.pumpAndSettle();
+  });
+
+  testWidgets('auto ping times out and retries on the next tick', (
+    tester,
+  ) async {
+    final gate = Completer<void>();
+    final api = _devicesApi()..pingGate = gate;
+    await _openDevices(tester, api: api);
+
+    await tester.pump(const Duration(seconds: 25));
+    await tester.pump();
+    expect(api.pingCalls, hasLength(2));
+
+    await tester.pump(const Duration(seconds: 3));
+    await tester.pump();
+    await tester.pump(const Duration(seconds: 22));
+    await tester.pump();
+    expect(api.pingCalls, hasLength(4));
+
+    gate.complete();
+    await tester.pumpAndSettle();
+  });
+
+  testWidgets('exit picker fits and scrolls at the minimum window size', (
+    tester,
+  ) async {
+    final peers = [
+      for (var index = 0; index < 14; index++)
+        Peer(
+          id: 'node-$index',
+          hostname: 'peer-$index',
+          online: true,
+          exitNodeOption: true,
+          addresses: ['100.64.0.${index + 40}'],
+        ),
+    ];
+    final api = FakeTailnetApi(status: testStatus(peers: peers));
+    await _openDevices(tester, api: api, size: const Size(920, 640));
+
+    await tester.tap(find.byKey(const Key('exit-node-dropdown')));
+    await tester.pumpAndSettle();
+    final dialog = find.byKey(const Key('option-picker-dialog'));
+    final rect = tester.getRect(dialog);
+    expect(rect.width, closeTo(448, 0.5));
+    expect(rect.height, lessThanOrEqualTo(500));
+    expect(rect.left, greaterThanOrEqualTo(24));
+    expect(rect.top, greaterThanOrEqualTo(24));
+    expect(rect.right, lessThanOrEqualTo(920 - 24));
+    expect(rect.bottom, lessThanOrEqualTo(640 - 24));
+    expect(tester.takeException(), isNull);
+
+    final lastOption = find.byKey(const Key('exit-option-peer-13'));
+    await tester.ensureVisible(lastOption);
+    await tester.pumpAndSettle();
+    expect(lastOption, findsOneWidget);
+    expect(tester.takeException(), isNull);
   });
 
   testWidgets('peer.exitNode highlight works without selector match', (

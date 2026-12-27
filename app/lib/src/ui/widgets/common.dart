@@ -10,6 +10,8 @@ import 'package:tailnet/src/ui/glyphs.dart';
 export 'package:tailnet/src/models/formatting.dart';
 export 'package:tailnet/src/models/validation.dart';
 
+const pagePadding = EdgeInsets.fromLTRB(16, 0, 16, 28);
+
 Color coreStateColor(BuildContext context, CoreState state) {
   final scheme = context.colorScheme;
   return switch (state) {
@@ -56,17 +58,6 @@ String osLabel(String os) {
     '' => '',
     _ => os.trim(),
   };
-}
-
-String formatPingResult(PingResult result, {Peer? peer}) {
-  final mode = result.direct ? '直连' : '中继';
-  final relay = result.relayLabel.isNotEmpty
-      ? result.relayLabel
-      : (peer?.relayLabel ?? '');
-  if (!result.direct && relay.isNotEmpty) {
-    return '${result.latencyMs} ms · $mode · $relay';
-  }
-  return '${result.latencyMs} ms · $mode';
 }
 
 bool isCurrentExitNode(Peer peer, String exitNode) {
@@ -248,7 +239,7 @@ class PageHeader extends StatelessWidget {
     final scheme = context.colorScheme;
     final subtitle = this.subtitle;
     return Padding(
-      padding: const EdgeInsets.fromLTRB(20, 16, 20, 0),
+      padding: const EdgeInsets.only(top: 16),
       child: Row(
         children: [
           Expanded(

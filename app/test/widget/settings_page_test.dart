@@ -29,6 +29,24 @@ Future<void> _tapVisible(WidgetTester tester, Finder finder) async {
 }
 
 void main() {
+  testWidgets('option picker stays compact and centered on desktop', (
+    tester,
+  ) async {
+    await _openSettings(tester, size: const Size(1240, 900));
+
+    await tester.tap(find.byKey(const Key('interface-selector')));
+    await tester.pumpAndSettle();
+
+    final dialog = find.byKey(const Key('option-picker-dialog'));
+    expect(dialog, findsOneWidget);
+    final rect = tester.getRect(dialog);
+    final screen = tester.view.physicalSize / tester.view.devicePixelRatio;
+    expect(rect.width, closeTo(448, 0.5));
+    expect(rect.height, lessThanOrEqualTo(500));
+    expect(rect.center.dx, closeTo(screen.width / 2, 0.5));
+    expect(rect.center.dy, closeTo(screen.height / 2, 0.5));
+  });
+
   testWidgets('interface picker lists interfaces and saves a partial patch', (
     tester,
   ) async {
@@ -655,16 +673,8 @@ void main() {
           .value,
       isTrue,
     );
-
-    await _tapVisible(tester, find.byKey(const Key('settings-auto-open-auth')));
-    await tester.pumpAndSettle();
-    expect(harness.preferencesStore.value.autoOpenAuthUrl, isFalse);
-    expect(
-      tester
-          .widget<Switch>(find.byKey(const Key('settings-auto-open-auth')))
-          .value,
-      isFalse,
-    );
+    expect(find.byKey(const Key('settings-auto-open-auth')), findsNothing);
+    expect(find.text('自动打开登录链接'), findsNothing);
   });
 
   testWidgets(

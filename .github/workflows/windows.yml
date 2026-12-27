@@ -1,0 +1,162 @@
+name: Windows
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - 'v*'
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
+env:
+  GO_VERSION: '1.27.1'
+  FLUTTER_VERSION: '3.50.1'
+
+jobs:
+  build:
+    name: Build Windows x64
+    runs-on: windows-2022
+    timeout-minutes: 60
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache: true
+          cache-dependency-path: core/go.sum
+
+      - name: Setup Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          cache: true
+
+      - name: Enable git long paths
+        shell: pwsh
+        run: git config --global core.longpaths true
+
+      - name: Run Go tests
+        working-directory: core
+        run: go test ./...
+
+      - name: Vet Go code
+        working-directory: core
+        run: go vet ./...
+
+      - name: Build Go core
+        working-directory: core
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path build | Out-Null
+          go build -trimpath -ldflags "-s -w -H=windowsgui" -o build/tailnet-core.exe ./cmd/tailnet-core
+
+      - name: Install Flutter dependencies
+        working-directory: app
+        run: flutter pub get
+
+      - name: Analyze Flutter app
+        working-directory: app
+        run: flutter analyze
+
+      - name: Test Flutter app
+        working-directory: app
+        run: flutter test
+
+      - name: Build Flutter app
+        working-directory: app
+        run: flutter build windows --release
+
+      - name: Copy Go core into release bundle
+        shell: pwsh
+        run: |
+          $source = Join-Path $env:GITHUB_WORKSPACE 'core\build\tailnet-core.exe'
+          $releaseDir = Join-Path $env:GITHUB_WORKSPACE 'app\build\windows\x64\runner\Release'
+          if (-not (Test-Path -LiteralPath $source -PathType Leaf)) {
+            throw "Missing Go core build output: $source"
+          }
+          if (-not (Test-Path -LiteralPath $releaseDir -PathType Container)) {
+            throw "Missing Flutter release directory: $releaseDir"
+          }
+          Copy-Item -LiteralPath $source -Destination (Join-Path $releaseDir 'tailnet-core.exe') -Force
+
+      - name: Ensure Inno Setup
+        shell: pwsh
+        run: |
+          $iscc = Get-Command iscc -CommandType Application -ErrorAction SilentlyContinue |
+            Select-Object -First 1
+          if (-not $iscc) {
+            $installDir = Join-Path ${env:ProgramFiles(x86)} 'Inno Setup 6'
+            $defaultIscc = Join-Path $installDir 'ISCC.exe'
+            if (-not (Test-Path -LiteralPath $defaultIscc -PathType Leaf)) {
+              choco install innosetup -y --no-progress
+              if ($LASTEXITCODE -ne 0) {
+                throw "Chocolatey failed to install Inno Setup (exit $LASTEXITCODE)."
+              }
+            }
+            $iscc = Get-Command iscc -CommandType Application -ErrorAction SilentlyContinue |
+              Select-Object -First 1
+            if ($iscc) {
+              $installDir = Split-Path -Parent $iscc.Source
+            } elseif (Test-Path -LiteralPath $defaultIscc -PathType Leaf) {
+              $installDir = Split-Path -Parent $defaultIscc
+            } else {
+              throw "Inno Setup was not found in PATH or at $defaultIscc after installation."
+            }
+            Add-Content -Path $env:GITHUB_PATH -Value $installDir
+            $env:PATH = "$installDir;$env:PATH"
+          }
+
+      - name: Build Inno Setup installer
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          iscc packaging/windows/tailnet.iss
+          if ($LASTEXITCODE -ne 0) {
+            throw "Inno Setup compiler failed with exit code $LASTEXITCODE."
+          }
+
+      - name: Upload Windows installer
+        uses: actions/upload-artifact@v4
+        with:
+          name: tailnet-windows-x64
+          path: dist/tailnet-windows-x64-setup.exe
+          if-no-files-found: error
+          retention-days: 14
+
+  release:
+    name: Publish tagged release
+    needs: build
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && github.event.repository.fork == false
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: write
+    steps:
+      - name: Download Windows installer
+        uses: actions/download-artifact@v4
+        with:
+          name: tailnet-windows-x64
+          path: artifacts
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: artifacts/tailnet-windows-x64-setup.exe
+          fail_on_unmatched_files: true
+          generate_release_notes: true

@@ -1,0 +1,218 @@
+package bind
+
+import (
+	"errors"
+	"fmt"
+	"net"
+	"net/netip"
+	"sort"
+	"strconv"
+	"strings"
+)
+
+type InterfaceInfo struct {
+	Name      string   `json:"name"`
+	Index     int      `json:"index"`
+	Addresses []string `json:"addresses"`
+	Up        bool     `json:"up"`
+	Loopback  bool     `json:"loopback"`
+}
+
+func ListInterfaces() ([]InterfaceInfo, error) {
+	rawInterfaces, err := net.Interfaces()
+	if err != nil {
+		return nil, fmt.Errorf("list network interfaces: %w", err)
+	}
+	interfaces := make([]InterfaceInfo, 0, len(rawInterfaces))
+	for _, raw := range rawInterfaces {
+		addresses, err := interfaceAddresses(raw)
+		if err != nil {
+			return nil, fmt.Errorf("list addresses for interface %q: %w", raw.Name, err)
+		}
+		interfaces = append(interfaces, InterfaceInfo{
+			Name:      raw.Name,
+			Index:     raw.Index,
+			Addresses: addresses,
+			Up:        raw.Flags&net.FlagUp != 0,
+			Loopback:  raw.Flags&net.FlagLoopback != 0,
+		})
+	}
+	sortInterfaces(interfaces)
+	return interfaces, nil
+}
+
+func Validate(name string) (InterfaceInfo, error) {
+	if name == "" || strings.TrimSpace(name) != name {
+		return InterfaceInfo{}, errors.New("interface name is empty or has surrounding whitespace")
+	}
+	raw, err := net.InterfaceByName(name)
+	if err != nil {
+		return InterfaceInfo{}, fmt.Errorf("interface %q is unavailable: %w", name, err)
+	}
+	addresses, err := interfaceAddresses(*raw)
+	if err != nil {
+		return InterfaceInfo{}, fmt.Errorf("list addresses for interface %q: %w", name, err)
+	}
+	info := InterfaceInfo{
+		Name:      raw.Name,
+		Index:     raw.Index,
+		Addresses: addresses,
+		Up:        raw.Flags&net.FlagUp != 0,
+		Loopback:  raw.Flags&net.FlagLoopback != 0,
+	}
+	if err := validateInfo(info); err != nil {
+		return InterfaceInfo{}, err
+	}
+	return info, nil
+}
+
+func interfaceAddresses(raw net.Interface) ([]string, error) {
+	rawAddrs, err := raw.Addrs()
+	if err != nil {
+		return nil, err
+	}
+	addresses := make([]string, 0, len(rawAddrs))
+	for _, rawAddr := range rawAddrs {
+		switch addr := rawAddr.(type) {
+		case *net.IPNet:
+			if addr == nil || addr.IP == nil {
+				continue
+			}
+			ip := addr.IP
+			ones, bits := addr.Mask.Size()
+			if bits == 0 || ones < 0 {
+				addresses = append(addresses, ip.String())
+				continue
+			}
+			addresses = append(addresses, ip.String()+"/"+strconv.Itoa(ones))
+		case *net.IPAddr:
+			if addr == nil || addr.IP == nil {
+				continue
+			}
+			addresses = append(addresses, addr.String())
+		default:
+			if text := rawAddr.String(); text != "" {
+				addresses = append(addresses, text)
+			}
+		}
+	}
+	sort.Strings(addresses)
+	return addresses, nil
+}
+
+func sortInterfaces(interfaces []InterfaceInfo) {
+	sort.SliceStable(interfaces, func(i, j int) bool {
+		return interfaceLess(interfaces[i], interfaces[j])
+	})
+}
+
+func validateInfo(info InterfaceInfo) error {
+	if !info.Up {
+		return fmt.Errorf("interface %q is not up", info.Name)
+	}
+	if info.Loopback {
+		return fmt.Errorf("interface %q is a loopback interface", info.Name)
+	}
+	if info.Index <= 0 {
+		return fmt.Errorf("interface %q has an invalid index", info.Name)
+	}
+	for _, raw := range info.Addresses {
+		addr, ok := parseAddress(raw)
+		if !ok {
+			continue
+		}
+		addr = addr.Unmap()
+		if addr.IsLoopback() || addr.IsUnspecified() || addr.IsMulticast() || addr.IsLinkLocalUnicast() {
+			continue
+		}
+		if addr.IsGlobalUnicast() {
+			return nil
+		}
+	}
+	return fmt.Errorf("interface %q has no non-loopback unicast address", info.Name)
+}
+
+func parseAddress(raw string) (netip.Addr, bool) {
+	if prefix, err := netip.ParsePrefix(raw); err == nil {
+		return prefix.Addr(), true
+	}
+	if addr, err := netip.ParseAddr(raw); err == nil {
+		return addr, true
+	}
+	return netip.Addr{}, false
+}
+
+func interfaceLess(left, right InterfaceInfo) bool {
+	if left.Loopback != right.Loopback {
+		return !left.Loopback
+	}
+	if left.Up != right.Up {
+		return left.Up
+	}
+	leftName := strings.ToLower(left.Name)
+	rightName := strings.ToLower(right.Name)
+	if leftName != rightName {
+		return leftName < rightName
+	}
+	if left.Name != right.Name {
+		return left.Name < right.Name
+	}
+	return left.Index < right.Index
+}
+
+func selectFamilies(network string) (want4, want6 bool, err error) {
+	switch network {
+	case "tcp", "udp":
+		return true, true, nil
+	case "tcp4", "udp4":
+		return true, false, nil
+	case "tcp6", "udp6":
+		return false, true, nil
+	default:
+		return false, false, fmt.Errorf("unsupported network %q for interface binding", network)
+	}
+}
+
+func resolveBindErrors(network string, err4, err6 error) error {
+	want4, want6, err := selectFamilies(network)
+	if err != nil {
+		return err
+	}
+	switch {
+	case want4 && want6:
+		if err4 == nil || err6 == nil {
+			return nil
+		}
+		return errors.Join(err4, err6)
+	case want4:
+		return err4
+	case want6:
+		return err6
+	default:
+		return fmt.Errorf("unsupported network %q for interface binding", network)
+	}
+}
+
+func shouldBindAddress(address string) bool {
+	host, _, err := net.SplitHostPort(address)
+	if err != nil || host == "" {
+		return true
+	}
+	addr, err := netip.ParseAddr(host)
+	if err != nil {
+		return true
+	}
+	if !addr.IsValid() || addr.IsUnspecified() {
+		return true
+	}
+	addr = addr.Unmap()
+	return addr.IsGlobalUnicast() && !addr.IsLoopback() && !addr.IsLinkLocalUnicast() && !addr.IsMulticast()
+}
+
+func NewDialer(index int) *net.Dialer {
+	return &net.Dialer{Control: newBindControl(index)}
+}
+
+func NewListenConfig(index int) *net.ListenConfig {
+	return &net.ListenConfig{Control: newBindControl(index)}
+}

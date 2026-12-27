@@ -124,7 +124,7 @@ Requires bearer auth. The control API returns 200 whenever it is reachable:
 ```json
 {
   "ok": true,
-  "version": "0.1.0",
+  "version": "0.1.1",
   "state": "running",
   "online": true,
   "interfaceAvailable": true,
@@ -184,7 +184,7 @@ unavailable or on non-Windows platforms).
   "interface": {"name": "", "index": 0, "available": false, "error": ""},
   "dataDir": "",
   "configPath": "",
-  "version": "0.1.0"
+  "version": "0.1.1"
 }
 ```
 

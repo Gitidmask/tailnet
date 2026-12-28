@@ -43,6 +43,7 @@ class AppWindowController with wm.WindowListener implements WindowController {
   final Future<void> Function()? _onClose;
   Timer? _geometryTimer;
   bool _savingGeometry = false;
+  bool _showRequested = false;
   bool _destroyed = false;
   bool _disposed = false;
 
@@ -150,7 +151,7 @@ class AppWindowController with wm.WindowListener implements WindowController {
     if (_destroyed) {
       return;
     }
-    if (startMinimized) {
+    if (startMinimized && !_showRequested) {
       _visible.value = false;
       try {
         await wm.windowManager.setSkipTaskbar(true);
@@ -167,6 +168,7 @@ class AppWindowController with wm.WindowListener implements WindowController {
     if (_destroyed) {
       return;
     }
+    _showRequested = true;
     await wm.windowManager.setSkipTaskbar(false);
     await wm.windowManager.show();
     await wm.windowManager.focus();

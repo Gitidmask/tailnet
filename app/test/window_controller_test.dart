@@ -1,6 +1,7 @@
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:tailnet/src/desktop/window_activation.dart';
 import 'package:tailnet/src/desktop/window_controller.dart';
 
 void main() {
@@ -75,6 +76,48 @@ void main() {
     expect(controller.isVisible.value, isFalse);
   });
 
+  testWidgets('explicit show before first frame overrides start minimized', (
+    tester,
+  ) async {
+    final controller = await AppWindowController.initialize(
+      startMinimized: true,
+      closeToTray: true,
+    );
+    addTearDown(controller.dispose);
+
+    await controller.show();
+    expect(calls.where((call) => call.method == 'show'), hasLength(1));
+    expect(controller.isVisible.value, isTrue);
+
+    await tester.pumpWidget(const SizedBox.shrink());
+    await tester.pump();
+    await tester.idle();
+
+    expect(calls.where((call) => call.method == 'hide'), isEmpty);
+    expect(controller.isVisible.value, isTrue);
+  });
+
+  testWidgets('showing a hidden window restores taskbar and focus', (
+    tester,
+  ) async {
+    final controller = await AppWindowController.initialize(closeToTray: true);
+    addTearDown(controller.dispose);
+
+    await tester.pumpWidget(const SizedBox.shrink());
+    await tester.pump();
+    await tester.idle();
+    await controller.hideToTray();
+    expect(controller.isVisible.value, isFalse);
+    calls.clear();
+
+    await controller.show();
+    expect(
+      calls.map((call) => call.method),
+      containsAllInOrder(['setSkipTaskbar', 'show', 'focus']),
+    );
+    expect(controller.isVisible.value, isTrue);
+  });
+
   testWidgets('normal start shows the window only after the first frame', (
     tester,
   ) async {
@@ -89,5 +132,32 @@ void main() {
 
     expect(calls.where((call) => call.method == 'show'), isNotEmpty);
     expect(controller.isVisible.value, isTrue);
+  });
+
+  testWidgets('window activation channel invokes show handler', (tester) async {
+    const activationChannel = MethodChannel(windowActivationChannelName);
+    var showCalls = 0;
+    bindWindowActivationChannel(
+      onShow: () async {
+        showCalls++;
+      },
+    );
+    addTearDown(() {
+      activationChannel.setMethodCallHandler(null);
+    });
+
+    ByteData? reply;
+    await tester.binding.defaultBinaryMessenger.handlePlatformMessage(
+      windowActivationChannelName,
+      const StandardMethodCodec().encodeMethodCall(const MethodCall('show')),
+      (data) {
+        reply = data;
+      },
+    );
+    await tester.pump();
+
+    expect(showCalls, 1);
+    expect(reply, isNotNull);
+    expect(const StandardMethodCodec().decodeEnvelope(reply!), isNull);
   });
 }

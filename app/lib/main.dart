@@ -6,6 +6,7 @@ import 'package:tailnet/src/app.dart';
 import 'package:tailnet/src/core/sidecar.dart';
 import 'package:tailnet/src/desktop/startup_registry.dart';
 import 'package:tailnet/src/desktop/tray_controller.dart';
+import 'package:tailnet/src/desktop/window_activation.dart';
 import 'package:tailnet/src/desktop/window_controller.dart';
 import 'package:tailnet/src/models/models.dart';
 import 'package:tailnet/src/state/preferences_controller.dart';
@@ -91,6 +92,11 @@ Future<void> main() async {
   } catch (_) {
     window = null;
   }
+  bindWindowActivationChannel(
+    onShow: () async {
+      await window?.show();
+    },
+  );
 
   runApp(
     UncontrolledProviderScope(

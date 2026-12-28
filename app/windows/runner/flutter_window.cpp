@@ -1,11 +1,14 @@
 #include "flutter_window.h"
 
+#include <flutter/standard_method_codec.h>
+
 #include <optional>
 
 #include "flutter/generated_plugin_registrant.h"
 
-FlutterWindow::FlutterWindow(const flutter::DartProject& project)
-    : project_(project) {}
+FlutterWindow::FlutterWindow(const flutter::DartProject& project,
+                             UINT activate_message)
+    : project_(project), activate_message_(activate_message) {}
 
 FlutterWindow::~FlutterWindow() {}
 
@@ -24,6 +27,10 @@ bool FlutterWindow::OnCreate() {
   if (!flutter_controller_->engine() || !flutter_controller_->view()) {
     return false;
   }
+  window_channel_ =
+      std::make_unique<flutter::MethodChannel<flutter::EncodableValue>>(
+          flutter_controller_->engine()->messenger(), "tailnet/window",
+          &flutter::StandardMethodCodec::GetInstance());
   RegisterPlugins(flutter_controller_->engine());
   SetChildContent(flutter_controller_->view()->GetNativeWindow());
 
@@ -34,6 +41,7 @@ bool FlutterWindow::OnCreate() {
 }
 
 void FlutterWindow::OnDestroy() {
+  window_channel_.reset();
   if (flutter_controller_) {
     flutter_controller_ = nullptr;
   }
@@ -45,6 +53,24 @@ LRESULT
 FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
                               WPARAM const wparam,
                               LPARAM const lparam) noexcept {
+  if (activate_message_ != 0 && message == activate_message_) {
+    HWND handle = GetHandle();
+    if (handle != nullptr) {
+      if (::IsIconic(handle)) {
+        ::ShowWindow(handle, SW_RESTORE);
+      } else {
+        ::ShowWindow(handle, ::IsZoomed(handle) ? SW_SHOWMAXIMIZED
+                                                : SW_SHOWNORMAL);
+      }
+      ::SetForegroundWindow(handle);
+    }
+    if (window_channel_) {
+      window_channel_->InvokeMethod(
+          "show", std::unique_ptr<flutter::EncodableValue>());
+    }
+    return 0;
+  }
+
   // Give Flutter, including plugins, an opportunity to handle window messages.
   if (flutter_controller_) {
     std::optional<LRESULT> result =

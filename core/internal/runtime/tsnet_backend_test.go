@@ -5,14 +5,18 @@ import (
 	"context"
 	"log"
 	"net"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/metacubex/tailscale/feature/buildfeatures"
 	"github.com/metacubex/tailscale/ipn"
+	"github.com/metacubex/tailscale/net/netutil"
 
+	"github.com/Gitidmask/tailnet/core/internal/bind"
 	"github.com/Gitidmask/tailnet/core/internal/config"
 )
 
@@ -118,4 +122,97 @@ func TestNewTSNetServerRedactsAuthKeyInLogs(t *testing.T) {
 	if !strings.Contains(output.String(), "[redacted]") {
 		t.Fatalf("tsnet log did not contain redaction marker: %q", output.String())
 	}
+}
+
+func TestNewTSNetServerDisablesSystemProxy(t *testing.T) {
+	if buildfeatures.HasUseProxy {
+		t.Fatal("tailnet-core must be built without system proxy support")
+	}
+	t.Setenv("HTTP_PROXY", "http://127.0.0.1:1")
+	t.Setenv("HTTPS_PROXY", "http://127.0.0.1:1")
+	t.Setenv("ALL_PROXY", "http://127.0.0.1:1")
+
+	newTSNetServer(validIface(), config.Default(), t.TempDir(), testStateStore{}, nil)
+
+	transport := netutil.NewDefaultTransport()
+	if transport.Proxy != nil {
+		t.Fatal("tsnet default transport still uses a system proxy")
+	}
+}
+
+func TestNewTSNetServerPacketListenerBindsSelectedInterface(t *testing.T) {
+	interfaces, err := bind.ListInterfaces()
+	if err != nil {
+		t.Fatalf("ListInterfaces() = %v", err)
+	}
+	var eligible *bind.InterfaceInfo
+	for i := range interfaces {
+		info := &interfaces[i]
+		if info.Loopback || !info.Up || len(info.Addresses) == 0 {
+			continue
+		}
+		if interfaceHasIPv4(*info) {
+			eligible = info
+			break
+		}
+	}
+	if eligible == nil {
+		t.Skip("no eligible IPv4 interface")
+	}
+
+	server := newTSNetServer(*eligible, config.Default(), t.TempDir(), testStateStore{}, nil)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	pc, err := server.SystemPacketListener(ctx, "udp4", ":0")
+	if err != nil {
+		t.Fatalf("SystemPacketListener(udp4 :0) = %v", err)
+	}
+	defer pc.Close()
+	addr, ok := pc.LocalAddr().(*net.UDPAddr)
+	if !ok {
+		t.Fatalf("LocalAddr() = %T, want *net.UDPAddr", pc.LocalAddr())
+	}
+	if !interfaceHasIP(*eligible, addr.IP) {
+		t.Fatalf("packet listener bound to %s, want an address of %q (%v)", addr.IP, eligible.Name, eligible.Addresses)
+	}
+}
+
+func TestNewBoundResolverRejectsHostnameServer(t *testing.T) {
+	resolver := newBoundResolver(bind.NewDialer(1))
+	if _, err := resolver.Dial(context.Background(), "udp", "dns.example:53"); err == nil {
+		t.Fatal("resolver accepted a hostname DNS server address")
+	}
+}
+
+func interfaceHasIPv4(info bind.InterfaceInfo) bool {
+	for _, raw := range info.Addresses {
+		if addr, ok := parseTestAddress(raw); ok && addr.Is4() {
+			return true
+		}
+	}
+	return false
+}
+
+func interfaceHasIP(info bind.InterfaceInfo, ip net.IP) bool {
+	target, ok := netip.AddrFromSlice(ip)
+	if !ok {
+		return false
+	}
+	target = target.Unmap()
+	for _, raw := range info.Addresses {
+		if addr, ok := parseTestAddress(raw); ok && addr.Unmap() == target {
+			return true
+		}
+	}
+	return false
+}
+
+func parseTestAddress(raw string) (netip.Addr, bool) {
+	if prefix, err := netip.ParsePrefix(raw); err == nil {
+		return prefix.Addr(), true
+	}
+	if addr, err := netip.ParseAddr(raw); err == nil {
+		return addr, true
+	}
+	return netip.Addr{}, false
 }

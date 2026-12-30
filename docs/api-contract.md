@@ -94,8 +94,15 @@ logs, or error strings.
 }
 ```
 
-- `interfaceName`: required to run. Empty means `unconfigured` (control API only; no proxy, no
-  tsnet). Must name an existing, up, non-loopback-capable Windows interface.
+- `interfaceName`: single-select allowlist entry and required to run. Empty means `unconfigured`
+  (control API only; no proxy, no tsnet) and all interfaces are treated as blacklisted/fail-closed.
+  Non-empty must name the only allowed Windows interface; every other interface is treated as
+  blacklisted. It must exist, be up, be non-loopback, and have a non-loopback unicast address.
+  TCP, UDP, DNS, control/DERP, proxy, and forward egress are bound to this interface only. If the
+  interface is missing or down, its name does not match the selected name, or its index changes,
+  runtime/proxy stop and fail closed without falling back to another interface. UDP packet
+  listeners bind to the selected interface's address and multicast egress is pinned to that
+  interface.
 - `listenAddr`: loopback only (`127.0.0.1`, `localhost`, `::1`), explicit port `1..65535`.
 - `controlUrl`: empty or absolute `http`/`https` URL with a host.
 - `allowPublic`: default `false`. When false only destinations that `tsnet` routes via Tailscale
@@ -163,12 +170,17 @@ atomic rename, and `0600` best-effort permissions.
   `ui-preferences.json`, and other non-identity `tsnet` files. The user must set an administrator
   password again and re-enter Tailnet credentials/state. `/api/admin/reset` and bootstrap
   `/api/admin/setup` intentionally require the core bearer token but not an existing admin token so
-  recovery and first setup remain possible.
+  recovery and first setup remain possible. Because `interfaceName` is the sole allowlist entry,
+  clearing config leaves the allowlist empty: all interfaces remain blacklisted and the runtime
+  stays unconfigured/fail-closed until the user explicitly selects an allowed interface again.
 - **Boundary**: this at-rest protection is scoped to the current Windows user. A process running as
   the same user (or an administrator) that can call DPAPI, run `tailnet-core.exe`, read process
   memory, or reverse engineer the client may bypass the application-layer guard; this is not
   separate-user isolation or OS-level anti-tamper. Auxiliary caches that `tsnet` writes under the
   state directory are outside this encryption layer; the `ipn.StateStore` identity file is covered.
+  The interface allowlist is enforced inside the `tailnet-core`/`tailnet` processes only. It does
+  not install OS firewall/WFP rules and does not prevent other processes (including
+  `tailscaled.exe`, browsers, or other Tailscale clients) from using unselected interfaces.
 
 ## Control API
 

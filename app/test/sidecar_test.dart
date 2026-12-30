@@ -86,6 +86,21 @@ void main() {
       expect(ready.proxy, '127.0.0.1:7891');
     });
 
+    test('rejects non-loopback control and proxy addresses', () {
+      expect(
+        () => SidecarReady.tryParseLine(
+          'TAILNET_READY {"control":"192.168.1.20:12345","proxy":"127.0.0.1:7891"}',
+        ),
+        throwsFormatException,
+      );
+      expect(
+        () => SidecarReady.tryParseLine(
+          'TAILNET_READY {"control":"127.0.0.1:12345","proxy":"192.168.1.20:7891"}',
+        ),
+        throwsFormatException,
+      );
+    });
+
     test('ignores lines without the READY prefix', () {
       expect(SidecarReady.tryParseLine('some log'), isNull);
       expect(SidecarReady.tryParseLine('TAILNET_READYNOTJSON'), isNull);
@@ -414,6 +429,18 @@ void main() {
 
       await sidecar.stop();
       await sidecar.stop();
+
+      expect(shutdownRequests, ['POST /api/shutdown Bearer ${sidecar.token}']);
+      expect(fake.killed, isFalse);
+    });
+
+    test('shutdown bypasses environment proxy', () async {
+      final (sidecar, fake) = await startedSidecar(ignoreShutdown: false);
+
+      await HttpOverrides.runZoned(
+        () => sidecar.stop(),
+        findProxyFromEnvironment: (uri, environment) => 'PROXY 127.0.0.1:1',
+      );
 
       expect(shutdownRequests, ['POST /api/shutdown Bearer ${sidecar.token}']);
       expect(fake.killed, isFalse);

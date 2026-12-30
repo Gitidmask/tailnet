@@ -6,8 +6,8 @@
 
 - **显式代理**：浏览器/应用显式指向 `http://127.0.0.1:7891`，只影响按代理配置发起连接的进程。
 - **同端口双协议**：HTTP/CONNECT 与 SOCKS5 复用 `listenAddr`（默认 `127.0.0.1:7891`），端口可配置。
-- **严格网卡绑定**：所有 tsnet 出站连接、DNS 查询和 TCP 转发都绑定到选定的 Windows 网卡，不自动切换网卡。
-- **Fail-closed**：选定网卡失效或接口 Index 改变时，关闭本地代理并停止旧运行时；网卡恢复后才会按新绑定重新建立连接，绝不回退到其他网卡。
+- **单选网卡 allowlist**：设置页每行网卡使用 radio 单选，只有选中的 Windows 网卡允许承载 tailnet 流量；未选中的网卡在 tailnet 进程内一律视为黑名单。所有 tsnet 出站连接、DNS 查询、UDP/组播、控制/DERP 和代理/转发都绑定到该网卡，不自动切换网卡。
+- **Fail-closed**：选定网卡失效、名称不匹配或接口 Index 改变时，关闭本地代理并停止旧运行时；未选择网卡时全部网卡按黑名单处理。网卡恢复后才会按新绑定重新建立连接，绝不回退到其他网卡。
 - **默认最小暴露**：默认只允许 tailnet 地址、MagicDNS、已接受子网路由和 exit node 路由；公网直连必须显式开启 `allowPublic`。
 - **用户态安装与免安装 ZIP**：Release 同时提供 Inno Setup 用户态安装包与免安装 ZIP；两者都不需要管理员权限、系统服务或 TUN 驱动，数据统一保存在 `%APPDATA%\tailnet`。
 
@@ -40,7 +40,7 @@ tailnet.exe (Flutter 桌面端) -- 本地控制 API（Bearer token；敏感写�
 - 可选代理认证：HTTP Basic（`407`）与 SOCKS5 RFC 1929，恒定时间比较；密码可直接配置或从密码文件读取，凭据不写日志。
 - 可选 loopback TCP 端口转发（如 `127.0.0.1:5432 -> db.tailnet:5432`），复用同一目标策略和网卡绑定。
 - 设备列表、在线/离线分组、直连/中继信息、延迟探测、并发“全部测速”、流量统计、最近活动与 exit node 下拉/手动兜底切换。
-- Windows 网卡选择/刷新/当前默认网卡一键选择、监听地址、`allowPublic`、accept-routes、hostname、authKey、control URL、ephemeral 等设置。
+- Windows 网卡单选 radio allowlist（只有选中网卡允许承载流量，未选中视为黑名单 fail-closed）、刷新/当前默认网卡一键选择、监听地址、`allowPublic`、accept-routes、hostname、authKey、control URL、ephemeral 等设置。
 - 系统托盘状态图标与提示随状态变化；关闭窗口隐藏到托盘，菜单支持显示主窗口、打开设置和优雅退出。
 - 开机自启（当前用户 HKCU Run）、启动最小化到托盘、记忆并校正窗口位置/大小、一键打开日志/配置目录。
 - `/api/health` 与状态页健康摘要：版本、连接/网卡/代理/转发状态、协议列表、Go 内存与默认 512 MiB `GOMEMLIMIT`。
@@ -86,7 +86,7 @@ Release 同时提供安装包与免安装 ZIP，任选其一：
 
 启动后：
 
-1. 在设置中选择网卡并保存；首次敏感操作会要求设置管理员密码（8–256 字节且不能为空白）。
+1. 在设置中通过 radio 选择唯一允许的网卡并保存；未选中的网卡按黑名单 fail-closed。首次敏感操作会要求设置管理员密码（8–256 字节且不能为空白）。
 2. 完成 tailnet 登录后，将浏览器或应用的 HTTP 代理设置为 `http://127.0.0.1:7891`；支持 SOCKS5 的应用也可指向同一地址。
 
 > 如果仓库尚未发布 Release，或需要从源码验证，可按下一节本地构建。安装包和免安装 ZIP 都只包含程序文件，配置、Tailscale 状态、日志与界面偏好统一保存在 `%APPDATA%\tailnet`；卸载或删除解压目录不会自动删除该目录。免安装版如已开启开机自启，移动解压目录后原 HKCU Run 值仍指向旧路径（设置会显示为关闭）；请从新位置启动 `tailnet.exe` 并重新开启“开机自启”开关以写入当前路径。
@@ -127,7 +127,7 @@ pwsh -NoProfile -File tool/build_windows.ps1 -Configuration Release
 
 ### 首次配置与登录
 
-1. 启动 `tailnet.exe`。首次启动若未选择网卡，请进入设置页选择一个处于启用状态、拥有非环回单播地址的网卡并保存；首次敏感操作会先要求设置管理员密码。
+1. 启动 `tailnet.exe`。首次启动若未选择允许网卡，请进入设置页通过 radio 选择一个处于启用状态、拥有非环回单播地址的网卡并保存；未选中的网卡按黑名单 fail-closed。首次敏感操作会先要求设置管理员密码。
 2. 保存后 core 会启动本地控制 API，并按所选网卡启动 tsnet 运行时。在状态页点击登录，打开或复制 `authUrl` 在浏览器中完成 tailnet 授权；新登录链接可按设置自动打开一次。
 3. 等待状态从 `needs_login` / `needs_approval` 进入 `running`。如果 tailnet 管理端要求设备审批，需要先在管理端批准。
 4. 运行时进入 `running` 且网卡绑定成功后，本地代理才会在设置中的监听地址（默认 `127.0.0.1:7891`）开始监听。
@@ -180,7 +180,7 @@ curl.exe --proxy socks5h://127.0.0.1:7891 http://<tailnet-host>/
 
 | 设置 | 配置键 | 默认值 | 说明 |
 | --- | --- | --- | --- |
-| 网卡 | `interfaceName` | 空 | 必填。必须是存在、已启用且带非环回单播地址的 Windows 网卡；丢失时 fail-closed。 |
+| 网卡 | `interfaceName` | 空 | 单选 allowlist 的唯一允许项；空值表示全部网卡按黑名单处理。非空必须是存在、已启用且带非环回单播地址的 Windows 网卡；其他网卡在 tailnet 进程内一律视为黑名单。丢失、名称不匹配或 Index 改变时 fail-closed，不回退。 |
 | 监听地址 | `listenAddr` | `127.0.0.1:7891` | 仅允许环回地址和显式端口。修改后重新绑定本地代理。 |
 | 允许公网直连 | `allowPublic` | `false` | 关闭时只允许经 tailnet 路由的目标；开启后非 tailnet 目标也走选定网卡。环回、链路本地和组播目标始终拒绝。 |
 | 接受子网路由 | `acceptRoutes` | `false` | 设置 tsnet 的 `RouteAll`，接受对端宣告的子网路由。 |
@@ -194,7 +194,7 @@ curl.exe --proxy socks5h://127.0.0.1:7891 http://<tailnet-host>/
 | 状态目录 | `stateDir` | 空 | 留空使用 `%APPDATA%\tailnet\state`。 |
 | 临时节点 | `ephemeral` | `false` | 是否注册为临时节点。 |
 
-带运行时字段的设置变更会重启 tsnet；只改 `listenAddr` 会重新绑定代理；只改 `forwards` 会重建转发监听；只改 `proxyAuth` 会重新读取凭据；只改 `allowPublic` 会原地更新目标策略。
+带运行时字段的设置变更会重启 tsnet；切换允许网卡会关闭旧运行时并按新网卡重新绑定全部出站、DNS、UDP 与本地代理；只改 `listenAddr` 会重新绑定代理；只改 `forwards` 会重建转发监听；只改 `proxyAuth` 会重新读取凭据；只改 `allowPublic` 会原地更新目标策略。
 
 ### 无头 CLI
 
@@ -214,7 +214,8 @@ CLI 将 API JSON 输出到 stdout；缺失/损坏/过期会话、连接失败或
 
 - **平台范围**：v0.1 仅支持 Windows x64。
 - **不做系统级接管**：不安装 TUN 适配器、不设置系统全局代理、不提供透明代理或公网入站监听；只有显式使用 HTTP/SOCKS5 代理或配置的 loopback TCP 转发的流量才会经过 `tailnet-core.exe`，不支持显式代理的应用不会被代理。
-- **Fail-closed**：选定的 Windows 网卡消失、断开或不再满足条件时，core 会停止 tsnet 并关闭主代理和所有转发，不会回退到其他网卡；若同名网卡的接口 Index 改变，也会先关闭旧绑定再按新 Index 重启；网卡恢复后才重试。
+- **Fail-closed**：选定的 Windows 网卡消失、断开、名称不匹配或不再满足条件时，core 会停止 tsnet 并关闭主代理和所有转发，不会回退到其他网卡；若同名网卡的接口 Index 改变，也会先关闭旧绑定再按新 Index 重启；网卡恢复后才重试。未选择允许网卡时全部网卡按黑名单处理。
+- **进程内网卡 allowlist 的边界**：`interfaceName` 是唯一允许项，未选中网卡在 `tailnet-core.exe`/`tailnet.exe` 进程内按黑名单 fail-closed；该策略不安装 Windows 服务、不写入防火墙/WFP 规则，因此不会阻止 `tailscaled.exe`、其他 Tailscale 客户端、浏览器或其他程序在 `tailnet.exe` 关闭后通过未选中网卡访问网络（包括访问 `tailscale.com`）。如需全系统在软件关闭后仍禁止未选中网卡承载 Tailscale 流量，必须另行实现并安装具有管理员权限的系统级 egress guard。
 - **目标限制**：即使开启 `allowPublic`，也会拒绝环回、未指定、组播和链路本地目标；tailnet ACL、exit node 与子网路由策略仍由 Tailscale 侧决定。
 - **代理认证默认关闭**：`127.0.0.1:7891` 默认无客户端认证，同一台机器上的进程可以使用它；请将本机账户视为受信任边界。可在设置中启用 HTTP Basic / SOCKS5 RFC 1929 认证，密码也可来自受限的密码文件；固定 TCP 转发不套用主代理认证。
 - **本地控制面与管理员密码**：控制 API 仅监听环回地址，使用随机 Bearer token、拒绝带 `Origin` 的请求并校验 `Host`。修改设置（`PUT /api/settings`）、退出登录（`POST /api/logout`）和切换出口节点（`POST /api/exit-node`）还必须携带 `X-Tailnet-Admin-Token`；管理员令牌是随机 32 字节、仅驻留内存、5 分钟有效且最多保留 32 个。`GET /api/security`、`POST /api/admin/setup`、`POST /api/admin/unlock` 和忘记密码恢复端点 `POST /api/admin/reset` 仍只要求核心 Bearer token，其中 reset 必须提交精确的 `{"confirm":"RESET"}`。`control.session.json` 是加密信封，以 `0600` 尽力收紧权限并在正常退出时删除；不要共享数据目录。

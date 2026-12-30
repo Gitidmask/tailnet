@@ -8,6 +8,7 @@ import 'dart:math';
 import 'package:flutter/foundation.dart';
 import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
+import 'package:tailnet/src/core/loopback.dart';
 
 const kCoreExecutableName = 'tailnet-core.exe';
 const kCoreLauncherName = 'tailnet-core-launcher.exe';
@@ -129,6 +130,12 @@ class SidecarReady {
         proxy is! String ||
         proxy.trim().isEmpty) {
       throw const FormatException('READY 行缺少 control 或 proxy');
+    }
+    try {
+      parseLoopbackHttpUri(control, name: 'control');
+      parseLoopbackHttpUri(proxy, name: 'proxy');
+    } on ArgumentError {
+      throw const FormatException('READY 行的 control 与 proxy 必须是环回地址');
     }
     return SidecarReady(control: control.trim(), proxy: proxy.trim());
   }
@@ -481,13 +488,14 @@ class Sidecar {
 
   Future<void> _postShutdown(String control) async {
     final trimmed = control.trim();
-    final uri = Uri.tryParse(
-      trimmed.contains('://') ? trimmed : 'http://$trimmed',
-    );
-    if (uri == null || uri.host.isEmpty) {
+    final Uri uri;
+    try {
+      uri = parseLoopbackHttpUri(trimmed, name: 'control');
+    } on ArgumentError {
       return;
     }
     final client = _httpClient ?? HttpClient();
+    forceDirectConnections(client);
     final timeout = shutdownTimeout < const Duration(seconds: 1)
         ? shutdownTimeout
         : const Duration(seconds: 1);

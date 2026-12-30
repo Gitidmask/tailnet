@@ -52,7 +52,7 @@ void main() {
 
     expect(find.byKey(const Key('settings-page')), findsOneWidget);
     expect(find.byKey(const Key('settings-interface-warning')), findsOneWidget);
-    expect(find.text('尚未选择网卡'), findsOneWidget);
+    expect(find.text('尚未选择允许网卡'), findsOneWidget);
 
     await tester.tap(find.byKey(const Key('nav-status')));
     await tester.pumpAndSettle();

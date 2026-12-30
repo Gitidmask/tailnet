@@ -963,6 +963,69 @@ func TestManagerInterfaceLossFailsClosedAndRecovers(t *testing.T) {
 	}
 }
 
+func TestManagerRejectsInterfaceNameMismatch(t *testing.T) {
+	cfg := config.Default()
+	cfg.InterfaceName = "WLAN"
+	local := &fakeLocalClient{status: runningStatus()}
+	var factoryCalls atomic.Int32
+	validate := func(string) (bind.InterfaceInfo, error) {
+		return validIface(), nil
+	}
+	factory := func(bind.InterfaceInfo, config.Config, string, *log.Logger) Backend {
+		factoryCalls.Add(1)
+		return &fakeBackend{local: local}
+	}
+	proxy := &fakeProxy{}
+	m, _ := testManager(t, cfg, local, proxy, validate, factory, 0)
+	ctx := context.Background()
+
+	if err := m.Start(ctx); err == nil {
+		t.Fatal("Start() = nil, want allowlist mismatch error")
+	}
+	if factoryCalls.Load() != 0 {
+		t.Fatalf("backend factory calls = %d, want 0", factoryCalls.Load())
+	}
+	if starts, _ := proxy.counts(); starts != 0 {
+		t.Fatalf("proxy Start calls = %d, want 0", starts)
+	}
+	status, err := m.Status(ctx)
+	if err != nil {
+		t.Fatalf("Status() = %v", err)
+	}
+	if status.State != StateFailed || !strings.Contains(status.Error, "WLAN") || !strings.Contains(status.Error, "Ethernet") {
+		t.Fatalf("status = %+v, want failed allowlist mismatch", status)
+	}
+}
+
+func TestManagerUsesOnlySelectedAllowlistedInterface(t *testing.T) {
+	cfg := config.Default()
+	cfg.InterfaceName = "Ethernet"
+	local := &fakeLocalClient{status: runningStatus()}
+	var validated []string
+	var created []string
+	validate := func(name string) (bind.InterfaceInfo, error) {
+		validated = append(validated, name)
+		return validIface(), nil
+	}
+	factory := func(info bind.InterfaceInfo, _ config.Config, _ string, _ *log.Logger) Backend {
+		created = append(created, info.Name)
+		return &fakeBackend{local: local}
+	}
+	m, _ := testManager(t, cfg, local, nil, validate, factory, time.Hour)
+	ctx := context.Background()
+	if err := m.Start(ctx); err != nil {
+		t.Fatalf("Start() = %v", err)
+	}
+	defer m.Stop(ctx)
+
+	if len(validated) != 1 || validated[0] != "Ethernet" {
+		t.Fatalf("validated interfaces = %v, want [Ethernet]", validated)
+	}
+	if len(created) != 1 || created[0] != "Ethernet" {
+		t.Fatalf("backend interfaces = %v, want [Ethernet]", created)
+	}
+}
+
 func TestManagerSerializesStartAndClose(t *testing.T) {
 	cfg := config.Default()
 	cfg.InterfaceName = "Ethernet"

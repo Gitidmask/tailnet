@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:tailnet/src/core/loopback.dart';
 import 'package:tailnet/src/models/models.dart';
 
 class ApiException implements Exception {
@@ -60,6 +61,7 @@ class HttpTailnetApi implements TailnetApi {
   }) : _baseUri = _parseControlAddress(controlAddress),
        _client = httpClient ?? HttpClient(),
        _now = now ?? DateTime.now {
+    forceDirectConnections(_client);
     _client.connectionTimeout = requestTimeout;
   }
 
@@ -88,17 +90,7 @@ class HttpTailnetApi implements TailnetApi {
   }
 
   static Uri _parseControlAddress(String controlAddress) {
-    final trimmed = controlAddress.trim();
-    if (trimmed.isEmpty) {
-      throw ArgumentError.value(controlAddress, 'controlAddress', '控制地址为空');
-    }
-    final uri = Uri.tryParse(
-      trimmed.contains('://') ? trimmed : 'http://$trimmed',
-    );
-    if (uri == null || uri.host.isEmpty) {
-      throw ArgumentError.value(controlAddress, 'controlAddress', '无效的控制地址');
-    }
-    return uri;
+    return parseLoopbackHttpUri(controlAddress, name: 'controlAddress');
   }
 
   Future<({int statusCode, String body})> _send(

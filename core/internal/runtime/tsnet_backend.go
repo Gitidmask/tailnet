@@ -11,7 +11,9 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 
+	mhttp "github.com/metacubex/http"
 	"github.com/metacubex/tailscale/envknob"
 	"github.com/metacubex/tailscale/ipn"
 	"github.com/metacubex/tailscale/tsnet"
@@ -41,13 +43,11 @@ func newTSNetServer(info bind.InterfaceInfo, cfg config.Config, stateDir string,
 		logger = log.New(io.Discard, "", 0)
 	}
 	boundDialer := bind.NewDialer(info.Index)
-	listenConfig := bind.NewListenConfig(info.Index)
-	resolver := &net.Resolver{
-		PreferGo: true,
-		Dial: func(ctx context.Context, network, address string) (net.Conn, error) {
-			return boundDialer.DialContext(ctx, network, address)
-		},
-	}
+	dnsDialer := bind.NewDialer(info.Index)
+	resolver := newBoundResolver(dnsDialer)
+	boundDialer.Resolver = resolver
+	configureDefaultTransport(boundDialer)
+	listenConfig := bind.NewListenConfigForInterface(info)
 	logf := func(format string, args ...any) {
 		message := fmt.Sprintf(format, args...)
 		if cfg.AuthKey != "" {
@@ -73,6 +73,48 @@ func newTSNetServer(info bind.InterfaceInfo, cfg config.Config, stateDir string,
 		},
 		UserLogf: logf,
 		Logf:     logf,
+	}
+}
+
+var (
+	defaultTransportOnce   sync.Once
+	defaultTransportDialer atomic.Pointer[net.Dialer]
+)
+
+func configureDefaultTransport(dialer *net.Dialer) {
+	defaultTransportDialer.Store(dialer)
+	defaultTransportOnce.Do(func() {
+		transport, ok := mhttp.DefaultTransport.(*mhttp.Transport)
+		if !ok {
+			return
+		}
+		transport.Proxy = nil
+		transport.Dial = nil
+		transport.DialContext = func(ctx context.Context, network, address string) (net.Conn, error) {
+			current := defaultTransportDialer.Load()
+			if current == nil {
+				return nil, errors.New("bound dialer is not configured")
+			}
+			return current.DialContext(ctx, network, address)
+		}
+		transport.DialTLS = nil
+		transport.DialTLSContext = nil
+	})
+}
+
+func newBoundResolver(dialer *net.Dialer) *net.Resolver {
+	return &net.Resolver{
+		PreferGo: true,
+		Dial: func(ctx context.Context, network, address string) (net.Conn, error) {
+			host, _, err := net.SplitHostPort(address)
+			if err != nil {
+				return nil, fmt.Errorf("invalid DNS server address %q: %w", address, err)
+			}
+			if _, err := netip.ParseAddr(host); err != nil {
+				return nil, fmt.Errorf("DNS server address %q must be an IP address", host)
+			}
+			return dialer.DialContext(ctx, network, address)
+		},
 	}
 }
 

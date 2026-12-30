@@ -122,6 +122,28 @@ func TestP1CLIStatusUsesBearerSessionAndPrintsRedactedJSON(t *testing.T) {
 	}
 }
 
+func TestControlSessionURLRejectsNonLoopbackHosts(t *testing.T) {
+	for _, raw := range []string{
+		"192.168.1.20:12345",
+		"http://192.168.1.20:12345",
+		"http://example.com:12345",
+		"https://127.0.0.1:12345",
+	} {
+		if got, err := controlSessionURL(raw); err == nil {
+			t.Fatalf("controlSessionURL(%q) = %q, want error", raw, got)
+		}
+	}
+	for _, raw := range []string{
+		"127.0.0.1:12345",
+		"localhost:12345",
+		"[::1]:12345",
+	} {
+		if _, err := controlSessionURL(raw); err != nil {
+			t.Fatalf("controlSessionURL(%q) = %v, want nil", raw, err)
+		}
+	}
+}
+
 func TestP1CLIStatusUsesTAILNETDataDir(t *testing.T) {
 	const token = "env-data-dir-token"
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

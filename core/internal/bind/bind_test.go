@@ -199,11 +199,58 @@ func TestShouldBindAddress(t *testing.T) {
 		{address: ":0", listen: true, want: true},
 		{address: "192.168.1.10:0", listen: true, want: true},
 		{address: "203.0.113.5:443", want: true},
+		{address: "169.254.1.2:53", want: true},
+		{address: "[fe80::1]:53", want: true},
+		{address: "239.255.255.250:1900", want: true},
+		{address: "[ff02::1]:1900", want: true},
+		{address: "255.255.255.255:67", want: true},
 	}
 	for _, test := range tests {
 		if got := shouldBindAddress(test.address); got != test.want {
 			t.Errorf("shouldBindAddress(%q) = %v, want %v", test.address, got, test.want)
 		}
+	}
+}
+
+func TestPacketListenAddress(t *testing.T) {
+	info := InterfaceInfo{
+		Name:      "WLAN",
+		Index:     12,
+		Addresses: []string{"192.168.1.20/24", "2001:db8::20/64"},
+	}
+	tests := []struct {
+		name    string
+		network string
+		address string
+		want    string
+		wantErr bool
+	}{
+		{name: "ipv4 wildcard", network: "udp4", address: ":0", want: "192.168.1.20:0"},
+		{name: "ipv4 zero", network: "udp4", address: "0.0.0.0:0", want: "192.168.1.20:0"},
+		{name: "ipv6 wildcard", network: "udp6", address: ":0", want: "[2001:db8::20]:0"},
+		{name: "loopback", network: "udp4", address: "127.0.0.1:0", want: "127.0.0.1:0"},
+		{name: "foreign address", network: "udp4", address: "10.0.0.8:0", wantErr: true},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			got, err := packetListenAddress(info, test.network, test.address)
+			if test.wantErr {
+				if err == nil {
+					t.Fatalf("packetListenAddress(%q, %q) = %q, want error", test.network, test.address, got)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("packetListenAddress(%q, %q) = %v", test.network, test.address, err)
+			}
+			if got != test.want {
+				t.Fatalf("packetListenAddress(%q, %q) = %q, want %q", test.network, test.address, got, test.want)
+			}
+		})
+	}
+	v6Only := InterfaceInfo{Name: "v6only", Index: 13, Addresses: []string{"2001:db8::21/64"}}
+	if _, err := packetListenAddress(v6Only, "udp4", ":0"); err == nil {
+		t.Fatal("packetListenAddress(udp4 without IPv4) = nil error, want fail-closed")
 	}
 }
 

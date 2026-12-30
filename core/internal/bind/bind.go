@@ -1,6 +1,7 @@
 package bind
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"net"
@@ -211,13 +212,160 @@ func shouldBindAddress(address string) bool {
 		return true
 	}
 	addr = addr.Unmap()
-	return addr.IsGlobalUnicast() && !addr.IsLoopback() && !addr.IsLinkLocalUnicast() && !addr.IsMulticast()
+	return !addr.IsLoopback()
 }
 
 func NewDialer(index int) *net.Dialer {
-	return &net.Dialer{Control: newBindControl(index)}
+	return &net.Dialer{Control: newBindControl(index, netip.Addr{}, false)}
 }
 
-func NewListenConfig(index int) *net.ListenConfig {
-	return &net.ListenConfig{Control: newBindControl(index)}
+type ListenConfig struct {
+	info InterfaceInfo
+	lc   net.ListenConfig
+	err  error
+}
+
+func NewListenConfig(index int) *ListenConfig {
+	raw, err := net.InterfaceByIndex(index)
+	if err != nil {
+		return &ListenConfig{err: fmt.Errorf("interface index %d is unavailable: %w", index, err)}
+	}
+	addresses, err := interfaceAddresses(*raw)
+	if err != nil {
+		return &ListenConfig{err: fmt.Errorf("list addresses for interface %q: %w", raw.Name, err)}
+	}
+	return NewListenConfigForInterface(InterfaceInfo{
+		Name:      raw.Name,
+		Index:     raw.Index,
+		Addresses: addresses,
+		Up:        raw.Flags&net.FlagUp != 0,
+		Loopback:  raw.Flags&net.FlagLoopback != 0,
+	})
+}
+
+func NewListenConfigForInterface(info InterfaceInfo) *ListenConfig {
+	ipv4, _ := interfaceIPv4(info)
+	return &ListenConfig{
+		info: info,
+		lc:   net.ListenConfig{Control: newBindControl(info.Index, ipv4, true)},
+	}
+}
+
+func (c *ListenConfig) ListenPacket(ctx context.Context, network, address string) (net.PacketConn, error) {
+	if c == nil {
+		return nil, errors.New("listen config is nil")
+	}
+	if c.err != nil {
+		return nil, c.err
+	}
+	if c.info.Index <= 0 {
+		return nil, errors.New("interface index must be positive")
+	}
+	boundAddress, err := packetListenAddress(c.info, network, address)
+	if err != nil {
+		return nil, err
+	}
+	return c.lc.ListenPacket(ctx, network, boundAddress)
+}
+
+func (c *ListenConfig) Listen(ctx context.Context, network, address string) (net.Listener, error) {
+	if c == nil {
+		return nil, errors.New("listen config is nil")
+	}
+	if c.err != nil {
+		return nil, c.err
+	}
+	if c.info.Index <= 0 {
+		return nil, errors.New("interface index must be positive")
+	}
+	boundAddress, err := packetListenAddress(c.info, network, address)
+	if err != nil {
+		return nil, err
+	}
+	return c.lc.Listen(ctx, network, boundAddress)
+}
+
+func packetListenAddress(info InterfaceInfo, network, address string) (string, error) {
+	host, port, err := net.SplitHostPort(address)
+	if err != nil {
+		return "", fmt.Errorf("invalid packet listen address %q: %w", address, err)
+	}
+	if host == "" {
+		return interfaceListenAddress(info, network, port)
+	}
+	addr, err := netip.ParseAddr(host)
+	if err != nil {
+		if strings.EqualFold(host, "localhost") {
+			return address, nil
+		}
+		return "", fmt.Errorf("packet listen host %q must be an IP address", host)
+	}
+	addr = addr.Unmap()
+	if addr.IsLoopback() {
+		return address, nil
+	}
+	if addr.IsUnspecified() {
+		return interfaceListenAddress(info, network, port)
+	}
+	if !interfaceHasAddress(info, addr) {
+		return "", fmt.Errorf("address %q is not on selected interface %q", host, info.Name)
+	}
+	return address, nil
+}
+
+func interfaceListenAddress(info InterfaceInfo, network, port string) (string, error) {
+	want4, want6, err := selectFamilies(network)
+	if err != nil {
+		return "", err
+	}
+	if want4 {
+		if addr, ok := interfaceIPv4(info); ok {
+			return net.JoinHostPort(addr.String(), port), nil
+		}
+	}
+	if want6 {
+		if addr, ok := interfaceIPv6(info); ok {
+			return net.JoinHostPort(addr.String(), port), nil
+		}
+	}
+	return "", fmt.Errorf("selected interface %q has no address for %s", info.Name, network)
+}
+
+func interfaceIPv4(info InterfaceInfo) (netip.Addr, bool) {
+	return interfaceAddress(info, true)
+}
+
+func interfaceIPv6(info InterfaceInfo) (netip.Addr, bool) {
+	return interfaceAddress(info, false)
+}
+
+func interfaceAddress(info InterfaceInfo, want4 bool) (netip.Addr, bool) {
+	for _, raw := range info.Addresses {
+		addr, ok := parseAddress(raw)
+		if !ok {
+			continue
+		}
+		addr = addr.Unmap()
+		if addr.Is4() != want4 || addr.IsLoopback() || addr.IsUnspecified() || addr.IsMulticast() {
+			continue
+		}
+		if addr.IsGlobalUnicast() {
+			return addr, true
+		}
+	}
+	return netip.Addr{}, false
+}
+
+func interfaceHasAddress(info InterfaceInfo, target netip.Addr) bool {
+	target = target.Unmap().WithZone("")
+	for _, raw := range info.Addresses {
+		addr, ok := parseAddress(raw)
+		if !ok {
+			continue
+		}
+		if addr.Unmap().WithZone("") == target {
+			return true
+		}
+	}
+	return false
 }

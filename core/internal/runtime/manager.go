@@ -126,7 +126,7 @@ func (m *Manager) startConfiguredLocked(ctx context.Context) error {
 	m.mu.Unlock()
 	go m.monitorLoop(monitorCtx, gen)
 
-	info, err := m.opts.ValidateInterface(cfg.InterfaceName)
+	info, err := m.validateAllowedInterface(cfg.InterfaceName)
 	if err != nil {
 		wrapped := fmt.Errorf("interface %q unavailable: %w", cfg.InterfaceName, err)
 		m.mu.Lock()
@@ -277,7 +277,7 @@ func (m *Manager) reconcile(ctx context.Context, gen uint64) {
 	if cfg.InterfaceName == "" {
 		return
 	}
-	info, err := m.opts.ValidateInterface(cfg.InterfaceName)
+	info, err := m.validateAllowedInterface(cfg.InterfaceName)
 	if err != nil {
 		m.mu.Lock()
 		if gen != m.generation {
@@ -828,6 +828,20 @@ func (m *Manager) currentConfig() config.Config {
 		return config.Default()
 	}
 	return m.opts.Store.Current()
+}
+
+func (m *Manager) validateAllowedInterface(name string) (bind.InterfaceInfo, error) {
+	info, err := m.opts.ValidateInterface(name)
+	if err != nil {
+		return bind.InterfaceInfo{}, err
+	}
+	if info.Name != name {
+		return bind.InterfaceInfo{}, fmt.Errorf("interface %q does not match selected interface %q", info.Name, name)
+	}
+	if info.Index <= 0 || !info.Up || info.Loopback {
+		return bind.InterfaceInfo{}, fmt.Errorf("interface %q is not an eligible allowlisted interface", name)
+	}
+	return info, nil
 }
 
 func (m *Manager) configPath() string {

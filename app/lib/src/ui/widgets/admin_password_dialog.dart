@@ -38,6 +38,15 @@ Future<bool> ensureAdminUnlocked(BuildContext context, WidgetRef ref) async {
       if (setup && error.statusCode == 409) {
         setup = false;
         errorText = '管理员密码已设置，请输入密码解锁';
+      } else if (!setup && error.statusCode == 409) {
+        setup = true;
+        errorText = '管理员密码尚未设置，请设置新的管理员密码';
+      } else if (error.statusCode == 403) {
+        errorText = setup ? '管理员密码设置失败，请重试' : '管理员密码不正确，请重试';
+      } else if (error.statusCode == 429) {
+        errorText = '密码尝试次数过多，请 30 秒后重试';
+      } else if (setup && error.statusCode == 400) {
+        errorText = '管理员密码需为 8–256 字节且不能为空白';
       } else {
         errorText = error.message;
       }

@@ -6,6 +6,7 @@ import 'package:prism_ui/prism_ui.dart' show Switch, TextField;
 import 'package:tailnet/src/core/api.dart';
 import 'package:tailnet/src/desktop/startup_registry.dart';
 import 'package:tailnet/src/models/models.dart';
+import 'package:tailnet/src/ui/widgets/option_picker.dart';
 
 import '../support/fake_tailnet_api.dart';
 import '../support/test_app.dart';
@@ -101,6 +102,60 @@ void main() {
     );
   });
 
+  testWidgets('interface picker uses single-select radio allowlist', (
+    tester,
+  ) async {
+    final api = FakeTailnetApi();
+    await _openSettings(tester, api: api);
+
+    await tester.tap(find.byKey(const Key('interface-selector')));
+    await tester.pumpAndSettle();
+
+    expect(find.byKey(const Key('interface-radio-WLAN')), findsOneWidget);
+    expect(find.byKey(const Key('interface-radio-Ethernet')), findsOneWidget);
+    expect(find.byKey(const Key('interface-radio-Loopback')), findsOneWidget);
+    expect(find.byKey(const Key('interface-radio-none')), findsOneWidget);
+    expect(find.textContaining('黑名单'), findsWidgets);
+    expect(find.textContaining('fail-closed'), findsWidgets);
+    expect(
+      tester
+          .widget<OptionRadio>(find.byKey(const Key('interface-radio-WLAN')))
+          .selected,
+      isTrue,
+    );
+    expect(
+      tester
+          .widget<OptionRadio>(
+            find.byKey(const Key('interface-radio-Ethernet')),
+          )
+          .selected,
+      isFalse,
+    );
+    expect(
+      tester
+          .widget<OptionRadio>(
+            find.byKey(const Key('interface-radio-Loopback')),
+          )
+          .enabled,
+      isFalse,
+    );
+
+    await tester.tap(find.byKey(const Key('interface-radio-Ethernet')));
+    await tester.pumpAndSettle();
+    expect(find.byKey(const Key('option-picker-dialog')), findsNothing);
+    expect(
+      tester
+          .widget<Text>(find.byKey(const Key('settings-interface-value')))
+          .data,
+      'Ethernet · 10.0.0.8/24',
+    );
+    expect(find.textContaining('已选择允许网卡 Ethernet'), findsOneWidget);
+
+    await tester.tap(find.byKey(const Key('settings-save')));
+    await tester.pumpAndSettle();
+    expect(api.settingsPatches.single, {'interfaceName': 'Ethernet'});
+  });
+
   testWidgets('invalid listen address is blocked before calling the API', (
     tester,
   ) async {
@@ -165,8 +220,25 @@ void main() {
       tester
           .widget<Text>(find.byKey(const Key('settings-interface-value')))
           .data,
-      '未选择网卡（仅控制 API）',
+      '未选择允许网卡（全部黑名单，仅控制 API）',
     );
+
+    await tester.tap(find.byKey(const Key('interface-selector')));
+    await tester.pumpAndSettle();
+    expect(
+      tester
+          .widget<OptionRadio>(find.byKey(const Key('interface-radio-none')))
+          .selected,
+      isTrue,
+    );
+    expect(
+      tester
+          .widget<OptionRadio>(find.byKey(const Key('interface-radio-WLAN')))
+          .selected,
+      isFalse,
+    );
+    await tester.tap(find.byKey(const Key('interface-option-none')));
+    await tester.pumpAndSettle();
 
     await tester.tap(find.byKey(const Key('settings-save')));
     await tester.pumpAndSettle();
@@ -266,6 +338,82 @@ void main() {
     await tester.tap(find.byKey(const Key('settings-save')));
     await tester.pumpAndSettle();
     expect(find.textContaining('保存失败：invalid listenAddr'), findsOneWidget);
+  });
+
+  testWidgets('save success and failure feedback stays visible near save', (
+    tester,
+  ) async {
+    final api = FakeTailnetApi();
+    await _openSettings(tester, api: api, size: const Size(1280, 640));
+
+    await _tapVisible(tester, find.byKey(const Key('allow-public-switch')));
+    await _tapVisible(tester, find.byKey(const Key('settings-save')));
+    await tester.pumpAndSettle();
+
+    final viewHeight =
+        tester.view.physicalSize.height / tester.view.devicePixelRatio;
+    final feedback = find.byKey(const Key('settings-feedback'));
+    final saveButton = find.byKey(const Key('settings-save'));
+    expect(
+      find.descendant(of: feedback, matching: find.text('设置已保存')),
+      findsOneWidget,
+    );
+    var feedbackRect = tester.getRect(feedback);
+    expect(feedbackRect.top, greaterThanOrEqualTo(0));
+    expect(feedbackRect.bottom, lessThanOrEqualTo(viewHeight));
+    expect(
+      feedbackRect.bottom,
+      lessThanOrEqualTo(tester.getRect(saveButton).top),
+    );
+
+    api.updateSettingsError = const ApiException(
+      'invalid listenAddr',
+      statusCode: 400,
+    );
+    await _tapVisible(tester, find.byKey(const Key('accept-routes-switch')));
+    await _tapVisible(tester, saveButton);
+    await tester.pumpAndSettle();
+
+    expect(
+      find.descendant(
+        of: feedback,
+        matching: find.textContaining('保存失败：invalid listenAddr'),
+      ),
+      findsOneWidget,
+    );
+    feedbackRect = tester.getRect(feedback);
+    expect(feedbackRect.top, greaterThanOrEqualTo(0));
+    expect(feedbackRect.bottom, lessThanOrEqualTo(viewHeight));
+    expect(
+      feedbackRect.bottom,
+      lessThanOrEqualTo(tester.getRect(saveButton).top),
+    );
+  });
+
+  testWidgets('wrong administrator password shows a Chinese error', (
+    tester,
+  ) async {
+    final api = FakeTailnetApi()
+      ..adminSession = false
+      ..passwordConfigured = true
+      ..adminPassword = 'secret-pass';
+    await _openSettings(tester, api: api);
+
+    await _tapVisible(tester, find.byKey(const Key('allow-public-switch')));
+    await _tapVisible(tester, find.byKey(const Key('settings-save')));
+    await tester.pumpAndSettle();
+    expect(find.byKey(const Key('admin-password-dialog')), findsOneWidget);
+
+    await tester.enterText(
+      find.byKey(const Key('admin-password-field')),
+      'wrong-pass',
+    );
+    await tester.tap(find.byKey(const Key('admin-password-submit')));
+    await tester.pumpAndSettle();
+
+    expect(find.text('管理员密码不正确，请重试'), findsOneWidget);
+    expect(find.byKey(const Key('admin-password-dialog')), findsOneWidget);
+    expect(api.settingsPatches, isEmpty);
   });
 
   testWidgets('refreshing interfaces reloads the picker options', (
@@ -813,7 +961,7 @@ void main() {
       tester
           .widget<Text>(find.byKey(const Key('settings-interface-value')))
           .data,
-      '未选择网卡（仅控制 API）',
+      '未选择允许网卡（全部黑名单，仅控制 API）',
     );
     expect(find.textContaining('安全数据已重置'), findsOneWidget);
   });

@@ -256,6 +256,11 @@ func controlSessionURL(value string) (string, error) {
 	if err != nil || parsed.Scheme != "http" || parsed.Host == "" || parsed.User != nil {
 		return "", errors.New("control session has invalid control address")
 	}
+	switch strings.ToLower(parsed.Hostname()) {
+	case "127.0.0.1", "localhost", "::1":
+	default:
+		return "", errors.New("control session address must be loopback")
+	}
 	parsed.Path = ""
 	parsed.RawPath = ""
 	parsed.RawQuery = ""

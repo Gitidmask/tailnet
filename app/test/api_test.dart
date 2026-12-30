@@ -468,6 +468,35 @@ void main() {
       );
     });
 
+    test('rejects non-loopback control addresses', () {
+      for (final address in [
+        '192.168.1.20:12345',
+        'http://example.com:12345',
+        'https://127.0.0.1:12345',
+      ]) {
+        expect(
+          () => HttpTailnetApi(controlAddress: address, token: token),
+          throwsA(isA<ArgumentError>()),
+        );
+      }
+    });
+
+    test('bypasses environment proxy for loopback control API', () async {
+      handler = (request, body) async => statusJson();
+      final status = await HttpOverrides.runZoned(() async {
+        final api = HttpTailnetApi(
+          controlAddress: controlAddress(),
+          token: token,
+        );
+        try {
+          return await api.fetchStatus();
+        } finally {
+          api.close();
+        }
+      }, findProxyFromEnvironment: (uri, environment) => 'PROXY 127.0.0.1:1');
+      expect(status.state.label, '已连接');
+    });
+
     test('admin unlock issues a token used by sensitive requests', () async {
       final now = DateTime.utc(2026, 12, 30, 6, 55);
       handler = (request, body) async {

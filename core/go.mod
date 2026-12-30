@@ -3,6 +3,7 @@ module github.com/Gitidmask/tailnet/core
 go 1.23.6
 
 require (
+	github.com/metacubex/http v0.1.7
 	github.com/metacubex/tailscale v0.0.0-20260821153257-ff0ecd818181
 	golang.org/x/crypto v0.33.0
 	golang.org/x/sys v0.30.0
@@ -28,7 +29,6 @@ require (
 	github.com/metacubex/gvisor v0.0.0-20251227095601-261ec1326fe8 // indirect
 	github.com/metacubex/hkdf v0.1.0 // indirect
 	github.com/metacubex/hpke v0.1.0 // indirect
-	github.com/metacubex/http v0.1.7 // indirect
 	github.com/metacubex/jsonv2 v0.0.0-20260721082349-16b4998c8f89 // indirect
 	github.com/metacubex/mlkem v0.1.0 // indirect
 	github.com/metacubex/randv2 v0.2.0 // indirect

@@ -17,16 +17,20 @@ import 'package:tailnet/src/ui/widgets/common.dart';
 import 'package:tailnet/src/ui/widgets/option_picker.dart';
 
 class _Feedback {
-  const _Feedback(this.message, this.level);
+  const _Feedback(this.message, this.level) : nearActions = false;
 
-  const _Feedback.success(this.message) : level = NoticeLevel.success;
+  const _Feedback.success(this.message, {this.nearActions = false})
+    : level = NoticeLevel.success;
 
-  const _Feedback.error(this.message) : level = NoticeLevel.error;
+  const _Feedback.error(this.message, {this.nearActions = false})
+    : level = NoticeLevel.error;
 
-  const _Feedback.info(this.message) : level = NoticeLevel.info;
+  const _Feedback.info(this.message, {this.nearActions = false})
+    : level = NoticeLevel.info;
 
   final String message;
   final NoticeLevel level;
+  final bool nearActions;
 }
 
 class _ForwardDraft {
@@ -374,19 +378,27 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
         exitNodeError != null ||
         !forwardsValid ||
         !proxyAuthValid) {
-      setState(() => _feedback = const _Feedback.error('请先修正表单中的错误'));
+      setState(
+        () =>
+            _feedback = const _Feedback.error('请先修正表单中的错误', nearActions: true),
+      );
       return;
     }
     final patch = _buildPatch();
     if (patch.isEmpty) {
-      setState(() => _feedback = const _Feedback.info('没有需要保存的更改'));
+      setState(
+        () => _feedback = const _Feedback.info('没有需要保存的更改', nearActions: true),
+      );
       return;
     }
     try {
       final controller = ref.read(tailnetControllerProvider.notifier);
       if (!await ensureAdminUnlocked(context, ref)) {
         if (mounted) {
-          setState(() => _feedback = const _Feedback.info('已取消管理员验证'));
+          setState(
+            () =>
+                _feedback = const _Feedback.info('已取消管理员验证', nearActions: true),
+          );
         }
         return;
       }
@@ -406,7 +418,12 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
         setState(() => _saving = false);
         if (!await ensureAdminUnlocked(context, ref)) {
           if (mounted) {
-            setState(() => _feedback = const _Feedback.info('已取消管理员验证'));
+            setState(
+              () => _feedback = const _Feedback.info(
+                '已取消管理员验证',
+                nearActions: true,
+              ),
+            );
           }
           return;
         }
@@ -427,13 +444,18 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
           const SecretPresence();
       setState(() {
         _syncFromConfig(saved, secrets);
-        _feedback = const _Feedback.success('设置已保存');
+        _feedback = const _Feedback.success('设置已保存', nearActions: true);
       });
     } catch (error) {
       if (!mounted) {
         return;
       }
-      setState(() => _feedback = _Feedback.error('保存失败：${errorTextOf(error)}'));
+      setState(
+        () => _feedback = _Feedback.error(
+          '保存失败：${errorTextOf(error)}',
+          nearActions: true,
+        ),
+      );
     } finally {
       if (mounted && _saving) {
         setState(() => _saving = false);
@@ -520,27 +542,32 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
               : (info.loopback ? '回环' : (info.up ? null : '未启用')),
           enabled: info.selectable || info.name == _interfaceName,
           key: Key('interface-option-${info.name}'),
+          radioKey: Key('interface-radio-${info.name}'),
         ),
       const PickerOption(
         value: '',
         title: '不绑定网卡',
-        subtitle: '仅启动控制 API（未配置状态）',
+        subtitle: '不允许任何网卡（全部按黑名单 fail-closed，仅控制 API）',
         key: Key('interface-option-none'),
+        radioKey: Key('interface-radio-none'),
       ),
     ];
     final selected = await showOptionPickerDialog(
       context: context,
       title: '选择网卡',
-      subtitle: '选择一个已启用且非回环的网络接口，tailnet 会通过它建立连接。',
+      subtitle: '单选允许出口：只有选中的网卡允许承载流量，未选中的网卡一律按黑名单处理；所选网卡不可用时 fail-closed。',
       selectedValue: _interfaceName,
       options: options,
+      selectionIndicator: OptionSelectionIndicator.radio,
     );
     if (selected == null || !mounted) {
       return;
     }
     setState(() {
       _interfaceName = selected;
-      _feedback = null;
+      _feedback = selected.isEmpty
+          ? const _Feedback.info('已选择不绑定网卡，全部网卡按黑名单 fail-closed')
+          : _Feedback.info('已选择允许网卡 $selected，保存后生效');
     });
   }
 
@@ -760,7 +787,7 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
     }
     final defaultInterface = _findDefaultInterface(state.interfaces);
     final interfaceSummary = _interfaceName.isEmpty
-        ? '未选择网卡（仅控制 API）'
+        ? '未选择允许网卡（全部黑名单，仅控制 API）'
         : selectedInterface == null || selectedInterface.addresses.isEmpty
         ? _interfaceName
         : '$_interfaceName · ${selectedInterface.addresses.join(', ')}';
@@ -800,11 +827,12 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
               child: NoticeBanner(
                 key: const Key('settings-interface-warning'),
                 level: NoticeLevel.warning,
-                title: '尚未选择网卡',
-                message: 'tailnet 将以未配置状态运行，无法建立代理连接。请选择要绑定的网卡。',
+                title: '尚未选择允许网卡',
+                message:
+                    '未选择允许网卡，所有网卡均按黑名单 fail-closed；tailnet 将以未配置状态运行，无法建立代理连接。',
               ),
             ),
-          if (_feedback != null)
+          if (_feedback != null && !_feedback!.nearActions)
             Padding(
               padding: const EdgeInsets.only(top: 12),
               child: NoticeBanner(
@@ -982,7 +1010,7 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
                 ),
               ),
             ],
-            footer: 'Tailscale 控制面与节点流量使用所选网卡；不创建系统 TUN 网卡。',
+            footer: '单选允许出口：仅选中的网卡允许承载 Tailscale 控制面与节点流量，其余网卡一律按黑名单 fail-closed；不创建系统 TUN 网卡。',
           ),
           _section(
             context,
@@ -1573,6 +1601,15 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
             ],
             footer: '重置不会删除日志与界面偏好，但会清除已保存的 Tailnet 授权密钥和节点身份。',
           ),
+          if (_feedback != null && _feedback!.nearActions)
+            Padding(
+              padding: const EdgeInsets.only(top: 16),
+              child: NoticeBanner(
+                key: const Key('settings-feedback'),
+                level: _feedback!.level,
+                message: _feedback!.message,
+              ),
+            ),
           Padding(
             padding: const EdgeInsets.only(top: 16),
             child: Row(

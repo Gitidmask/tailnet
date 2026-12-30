@@ -154,6 +154,31 @@ void main() {
     expect(api.logoutCalls, 1);
   });
 
+  testWidgets('logout prompts for the administrator password when locked', (
+    tester,
+  ) async {
+    final api = FakeTailnetApi()
+      ..adminSession = false
+      ..passwordConfigured = true
+      ..adminPassword = 'secret-pass';
+    await pumpTailnetApp(tester, api: api);
+
+    await tester.tap(find.byKey(const Key('status-logout-button')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const Key('logout-confirm')));
+    await tester.pumpAndSettle();
+    expect(find.byKey(const Key('admin-password-dialog')), findsOneWidget);
+    expect(api.logoutCalls, 0);
+
+    await tester.enterText(
+      find.byKey(const Key('admin-password-field')),
+      'secret-pass',
+    );
+    await tester.tap(find.byKey(const Key('admin-password-submit')));
+    await tester.pumpAndSettle();
+    expect(api.logoutCalls, 1);
+  });
+
   testWidgets('needs_approval shows its label and guidance', (tester) async {
     final api = FakeTailnetApi(
       status: testStatus(

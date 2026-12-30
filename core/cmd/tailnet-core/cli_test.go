@@ -13,16 +13,23 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/Gitidmask/tailnet/core/internal/secure"
 )
 
 type observedControlRequest struct {
 	method string
 	path   string
 	auth   string
+	admin  string
 }
 
 func writeCLISession(t *testing.T, dataDir, control, token string) {
 	t.Helper()
+	vault, err := secure.OpenVault(dataDir, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
 	payload, err := json.Marshal(map[string]string{
 		"control": control,
 		"token":   token,
@@ -30,7 +37,12 @@ func writeCLISession(t *testing.T, dataDir, control, token string) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(dataDir, "control.session.json"), payload, 0o600); err != nil {
+	path := filepath.Join(dataDir, "control.session.json")
+	sealed, err := vault.Seal(controlSessionPurpose, path, payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := secure.WriteFileAtomic(path, sealed, 0o600); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -143,12 +155,31 @@ func TestP1CLIStatusUsesTAILNETDataDir(t *testing.T) {
 
 func TestP1CLILogoutPostsWithBearerAndPrintsJSON(t *testing.T) {
 	const token = "cli-logout-token-secret"
+	const password = "cli-admin-password"
+	const adminToken = "cli-admin-token"
 	var observed atomic.Value
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/admin/unlock" {
+			if r.Header.Get("Authorization") != "Bearer "+token {
+				t.Errorf("unlock Authorization = %q", r.Header.Get("Authorization"))
+			}
+			var request struct {
+				Password string `json:"password"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&request); err != nil || request.Password != password {
+				w.WriteHeader(http.StatusForbidden)
+				_, _ = io.WriteString(w, `{"error":"invalid administrator password"}`)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"token":"`+adminToken+`","expiresAt":"2026-12-30T07:00:00Z"}`)
+			return
+		}
 		observed.Store(observedControlRequest{
 			method: r.Method,
 			path:   r.URL.Path,
 			auth:   r.Header.Get("Authorization"),
+			admin:  r.Header.Get("X-Tailnet-Admin-Token"),
 		})
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = io.WriteString(w, `{"ok":true}`)
@@ -162,7 +193,12 @@ func TestP1CLILogoutPostsWithBearerAndPrintsJSON(t *testing.T) {
 	writeCLISession(t, dataDir, parsed.Host, token)
 
 	var stdout, stderr bytes.Buffer
-	if code := run([]string{"logout", "--data-dir", dataDir}, &stdout, &stderr); code != 0 {
+	if code := runWithInput(
+		[]string{"logout", "--data-dir", dataDir},
+		strings.NewReader(password+"\n"),
+		&stdout,
+		&stderr,
+	); code != 0 {
 		t.Fatalf("logout exit code = %d, want 0; stderr=%q", code, stderr.String())
 	}
 	got := observed.Load().(observedControlRequest)
@@ -172,6 +208,9 @@ func TestP1CLILogoutPostsWithBearerAndPrintsJSON(t *testing.T) {
 	if got.auth != "Bearer "+token {
 		t.Fatalf("logout Authorization = %q, want Bearer session token", got.auth)
 	}
+	if got.admin != adminToken {
+		t.Fatalf("logout admin token = %q, want %q", got.admin, adminToken)
+	}
 	var payload map[string]any
 	if err := json.Unmarshal(stdout.Bytes(), &payload); err != nil || payload["ok"] != true {
 		t.Fatalf("logout stdout = %q, err=%v", stdout.String(), err)
@@ -179,8 +218,10 @@ func TestP1CLILogoutPostsWithBearerAndPrintsJSON(t *testing.T) {
 	if stderr.Len() != 0 {
 		t.Fatalf("logout stderr = %q, want empty", stderr.String())
 	}
-	if strings.Contains(stdout.String()+stderr.String(), token) {
-		t.Fatalf("logout output leaked session token")
+	for _, secret := range []string{token, password, adminToken} {
+		if strings.Contains(stdout.String()+stderr.String(), secret) {
+			t.Fatalf("logout output leaked secret %q", secret)
+		}
 	}
 }
 
@@ -264,6 +305,11 @@ func TestP1CLIErrorsAreReadableAndDoNotLeakSession(t *testing.T) {
 
 	t.Run("logout 409 JSON error", func(t *testing.T) {
 		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/api/admin/unlock" {
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = io.WriteString(w, `{"token":"admin-token"}`)
+				return
+			}
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusConflict)
 			_, _ = io.WriteString(w, `{"error":"tailnet runtime is not running"}`)
@@ -276,7 +322,12 @@ func TestP1CLIErrorsAreReadableAndDoNotLeakSession(t *testing.T) {
 		dataDir := t.TempDir()
 		writeCLISession(t, dataDir, parsed.Host, token)
 		var stdout, stderr bytes.Buffer
-		code := run([]string{"logout", "--data-dir", dataDir}, &stdout, &stderr)
+		code := runWithInput(
+			[]string{"logout", "--data-dir", dataDir},
+			strings.NewReader("admin-password\n"),
+			&stdout,
+			&stderr,
+		)
 		if code == 0 || stdout.Len() != 0 {
 			t.Fatalf("logout code=%d stdout=%q, want non-zero and empty stdout", code, stdout.String())
 		}
@@ -404,12 +455,16 @@ func TestP1RunWritesControlSessionBeforeReadyAndRemovesOnNormalExit(t *testing.T
 	if err != nil {
 		t.Fatalf("control session after READY = %v; stderr=%q", err, proc.stderr.String())
 	}
-	var session struct {
-		Control string `json:"control"`
-		Token   string `json:"token"`
+	if strings.Contains(string(raw), token) {
+		t.Fatal("control session file contains plaintext token")
 	}
-	if err := json.Unmarshal(raw, &session); err != nil {
-		t.Fatalf("control session JSON = %v", err)
+	vault, err := secure.OpenVault(dataDir, nil)
+	if err != nil {
+		t.Fatalf("open control session vault: %v", err)
+	}
+	session, err := readControlSession(sessionPath, vault)
+	if err != nil {
+		t.Fatalf("readControlSession() = %v", err)
 	}
 	if session.Control != ready.Control {
 		t.Fatalf("session control = %q, want %q", session.Control, ready.Control)

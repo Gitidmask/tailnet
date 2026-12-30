@@ -8,6 +8,7 @@ import 'package:prism_ui/prism_ui.dart';
 import 'package:tailnet/src/models/models.dart';
 import 'package:tailnet/src/state/tailnet_controller.dart';
 import 'package:tailnet/src/ui/glyphs.dart';
+import 'package:tailnet/src/ui/widgets/admin_password_dialog.dart';
 import 'package:tailnet/src/ui/widgets/common.dart';
 import 'package:tailnet/src/ui/widgets/option_picker.dart';
 
@@ -296,6 +297,10 @@ class _DevicesPageState extends ConsumerState<DevicesPage> {
 
   Future<void> _setExitNode(String value, String busyKey) async {
     if (_exitBusy.contains(busyKey)) {
+      return;
+    }
+    final unlocked = await ensureAdminUnlocked(context, ref);
+    if (!unlocked || !mounted) {
       return;
     }
     setState(() {

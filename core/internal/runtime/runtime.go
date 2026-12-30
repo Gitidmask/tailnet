@@ -83,6 +83,7 @@ type Options struct {
 	Logger            *log.Logger
 	ValidateInterface func(name string) (bind.InterfaceInfo, error)
 	NewBackend        BackendFactory
+	NewStateStore     func(stateDir string) (ipn.StateStore, error)
 	PollInterval      time.Duration
 	StatusTimeout     time.Duration
 }
@@ -113,25 +114,26 @@ type InterfaceStatus struct {
 }
 
 type Status struct {
-	State          string          `json:"state"`
-	BackendState   string          `json:"backendState"`
-	Error          string          `json:"error"`
-	AuthURL        string          `json:"authUrl"`
-	Hostname       string          `json:"hostname"`
-	Addresses      []string        `json:"addresses"`
-	MagicDNSSuffix string          `json:"magicDnsSuffix"`
-	Online         bool            `json:"online"`
-	Health         []string        `json:"health"`
-	Routes         []string        `json:"routes"`
-	Peers          []Peer          `json:"peers"`
-	ExitNode       string          `json:"exitNode"`
-	Forwards       []ForwardStatus `json:"forwards"`
-	Config         config.Config   `json:"config"`
-	Proxy          ProxyStatus     `json:"proxy"`
-	Interface      InterfaceStatus `json:"interface"`
-	DataDir        string          `json:"dataDir"`
-	ConfigPath     string          `json:"configPath"`
-	Version        string          `json:"version"`
+	State          string                `json:"state"`
+	BackendState   string                `json:"backendState"`
+	Error          string                `json:"error"`
+	AuthURL        string                `json:"authUrl"`
+	Hostname       string                `json:"hostname"`
+	Addresses      []string              `json:"addresses"`
+	MagicDNSSuffix string                `json:"magicDnsSuffix"`
+	Online         bool                  `json:"online"`
+	Health         []string              `json:"health"`
+	Routes         []string              `json:"routes"`
+	Peers          []Peer                `json:"peers"`
+	ExitNode       string                `json:"exitNode"`
+	Forwards       []ForwardStatus       `json:"forwards"`
+	Config         config.Config         `json:"config"`
+	Secrets        config.SecretPresence `json:"secrets"`
+	Proxy          ProxyStatus           `json:"proxy"`
+	Interface      InterfaceStatus       `json:"interface"`
+	DataDir        string                `json:"dataDir"`
+	ConfigPath     string                `json:"configPath"`
+	Version        string                `json:"version"`
 }
 
 type PingResult struct {

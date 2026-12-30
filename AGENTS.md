@@ -11,6 +11,8 @@ Independent Windows-first userspace Tailscale HTTP proxy. GPL-3.0.
 - `docs/api-contract.md` is the shared contract between the Go service and Flutter UI.
 - Network downloads may be slow: use `http://192.168.31.111:7890` as the HTTP/HTTPS proxy for
   build/download commands when needed. Never write this address into repository files.
+- 千万不要将流量打到有线网卡：未经用户明确允许，任何联网验证、探索或 agent 后台流量都不得
+  经有线网卡发送；无法确认出口或检测到有线网卡承载流量时，立即停止联网并报告用户。
 - Do not copy secrets (Tailscale auth keys, control tokens) into logs, fixtures, or commits.
 - Write tests first for behavior changes and run the relevant checks:
   - Go: `go test ./...`, `go vet ./...`, `gofmt -l .`

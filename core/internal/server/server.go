@@ -14,11 +14,16 @@ import (
 	"sync"
 	"time"
 
+	"github.com/metacubex/tailscale/ipn"
+
 	"github.com/Gitidmask/tailnet/core/internal/bind"
 	"github.com/Gitidmask/tailnet/core/internal/config"
 	"github.com/Gitidmask/tailnet/core/internal/control"
 	"github.com/Gitidmask/tailnet/core/internal/proxy"
 	"github.com/Gitidmask/tailnet/core/internal/runtime"
+	"github.com/Gitidmask/tailnet/core/internal/secure"
+	"github.com/Gitidmask/tailnet/core/internal/securestate"
+	"github.com/Gitidmask/tailnet/core/internal/security"
 )
 
 type Options struct {
@@ -31,6 +36,9 @@ type Options struct {
 	StatusTimeout     time.Duration
 	ValidateInterface func(string) (bind.InterfaceInfo, error)
 	NewBackend        runtime.BackendFactory
+	Protector         secure.Protector
+	Vault             *secure.Vault
+	Security          *security.Manager
 }
 
 type App struct {
@@ -39,6 +47,8 @@ type App struct {
 	configPath string
 	logger     *log.Logger
 	store      *config.Store
+	vault      *secure.Vault
+	security   *security.Manager
 	proxy      *proxy.Server
 	runtime    *runtime.Manager
 	control    *control.Server
@@ -138,15 +148,51 @@ func New(opts Options) (*App, error) {
 		configPath = filepath.Clean(configPath)
 	}
 
-	cfg, loadErr := config.Load(configPath)
+	vault := opts.Vault
+	if vault == nil {
+		opened, err := secure.OpenVault(dataDir, opts.Protector)
+		if err != nil {
+			return nil, fmt.Errorf("open vault: %w", err)
+		}
+		vault = opened
+	}
+
+	cfg := config.Default()
+	store, loadErr := config.OpenStore(configPath, vault)
 	configErr := ""
 	if loadErr != nil {
-		cfg = config.Default()
+		if errors.Is(loadErr, secure.ErrVaultKeyMissing) {
+			return nil, fmt.Errorf("configuration encryption key is unavailable: %w", loadErr)
+		}
 		configErr = loadErr.Error()
-	} else if err := config.Validate(cfg); err != nil {
-		configErr = err.Error()
+		store = config.NewStoreWithVault(configPath, cfg, vault)
+	} else {
+		cfg = store.Current()
+		if err := config.Validate(cfg); err != nil {
+			configErr = err.Error()
+		}
 	}
-	store := config.NewStore(configPath, cfg)
+	stateKey, err := vault.DeriveKey("state")
+	if err != nil {
+		return nil, fmt.Errorf("derive state encryption key: %w", err)
+	}
+	if !vault.Existed() && loadErr == nil {
+		stateDir := config.StateDir(cfg, dataDir)
+		if err := securestate.MigrateLegacy(stateDir, stateKey); err != nil {
+			configErr = joinMessages(configErr, fmt.Sprintf("migrate tailscale state: %v", err))
+		}
+	}
+
+	securityManager := opts.Security
+	if securityManager == nil {
+		securityManager, err = security.NewManager(security.Options{
+			Path:  security.SecurityPath(dataDir),
+			Vault: vault,
+		})
+		if err != nil {
+			return nil, fmt.Errorf("load administrator security: %w", err)
+		}
+	}
 
 	dialer := &runtimeDialer{}
 	proxyServer := proxy.New(dialer, cfg.AllowPublic, opts.Logger)
@@ -158,8 +204,11 @@ func New(opts Options) (*App, error) {
 		Logger:            opts.Logger,
 		ValidateInterface: opts.ValidateInterface,
 		NewBackend:        opts.NewBackend,
-		PollInterval:      opts.PollInterval,
-		StatusTimeout:     opts.StatusTimeout,
+		NewStateStore: func(stateDir string) (ipn.StateStore, error) {
+			return securestate.Open(stateDir, stateKey)
+		},
+		PollInterval:  opts.PollInterval,
+		StatusTimeout: opts.StatusTimeout,
 	})
 	dialer.manager = manager
 
@@ -169,12 +218,14 @@ func New(opts Options) (*App, error) {
 		configPath: configPath,
 		logger:     opts.Logger,
 		store:      store,
+		vault:      vault,
+		security:   securityManager,
 		proxy:      proxyServer,
 		runtime:    manager,
 		configErr:  configErr,
 		done:       make(chan struct{}),
 	}
-	app.control = control.NewServer(app, opts.ControlToken, opts.ControlListen, opts.Logger)
+	app.control = control.NewServer(app, app, opts.ControlToken, opts.ControlListen, opts.Logger)
 	if configErr != "" {
 		opts.Logger.Printf("server: configuration error: %s", configErr)
 	}
@@ -261,6 +312,7 @@ func (a *App) UpdateSettings(ctx context.Context, patch config.Patch) (*runtime.
 	}
 
 	previous := a.store.Current()
+	patch = config.PreserveMaskedProxyPassword(previous, patch)
 	next := config.ApplyPatch(previous, patch)
 	if err := config.Validate(next); err != nil {
 		return nil, err
@@ -319,6 +371,66 @@ func (a *App) UpdateSettings(ctx context.Context, patch config.Patch) (*runtime.
 		}
 	}
 	return a.Status(ctx)
+}
+
+func (a *App) PasswordConfigured() bool {
+	return a.security != nil && a.security.PasswordConfigured()
+}
+
+func (a *App) SetupAdminPassword(password string) (string, time.Time, error) {
+	if a.security == nil {
+		return "", time.Time{}, errors.New("administrator security is unavailable")
+	}
+	return a.security.SetupAdminPassword(password)
+}
+
+func (a *App) UnlockAdmin(password string) (string, time.Time, error) {
+	if a.security == nil {
+		return "", time.Time{}, errors.New("administrator security is unavailable")
+	}
+	return a.security.UnlockAdmin(password)
+}
+
+func (a *App) ValidateAdminToken(token string) bool {
+	return a.security != nil && a.security.ValidateAdminToken(token)
+}
+
+func (a *App) ResetSecurity(ctx context.Context) error {
+	a.settingsMu.Lock()
+	defer a.settingsMu.Unlock()
+	a.mu.RLock()
+	shuttingDown := a.shuttingDown
+	a.mu.RUnlock()
+	if shuttingDown {
+		return errors.New("server is shutting down")
+	}
+
+	previous := a.store.Current()
+	stateDir := config.StateDir(previous, a.dataDir)
+	var errs []error
+	if err := a.runtime.Stop(ctx); err != nil {
+		errs = append(errs, fmt.Errorf("stop runtime: %w", err))
+	}
+	if err := securestate.Reset(stateDir); err != nil {
+		errs = append(errs, fmt.Errorf("reset tailscale state: %w", err))
+	}
+	if err := a.store.Reset(); err != nil {
+		errs = append(errs, fmt.Errorf("reset config: %w", err))
+	}
+	if a.security != nil {
+		if err := a.security.Reset(); err != nil {
+			errs = append(errs, fmt.Errorf("reset administrator security: %w", err))
+		}
+	}
+	a.proxy.Configure(config.Default(), filepath.Dir(a.configPath))
+	a.mu.Lock()
+	a.configErr = ""
+	a.runtimeOn = false
+	a.mu.Unlock()
+	if len(errs) > 0 {
+		return errors.Join(errs...)
+	}
+	return nil
 }
 
 func (a *App) SetExitNode(ctx context.Context, value string) (*runtime.Status, error) {

@@ -25,13 +25,13 @@ tailnet-core.exe (proxymux + HTTP/SOCKS5/forwards + tsnet userspace)
    v
 tailnet/DERP
 
-tailnet.exe (Flutter 桌面端) -- 本地控制 API（Bearer token）--> tailnet-core.exe
+tailnet.exe (Flutter 桌面端) -- 本地控制 API（Bearer token；敏感写入需管理员令牌）--> tailnet-core.exe
 ```
 
 - `tailnet-core.exe`：Go 服务，负责 `tsnet.Server`、Windows 网卡绑定、同端口 HTTP/CONNECT/SOCKS5 代理、loopback TCP 端口转发和本地控制 API。
 - `tailnet-core-launcher.exe`：Windows GUI 子系统小型启动器；桌面端通过它以 `CREATE_NO_WINDOW` 启动 `tailnet-core.exe` 并托管进程生命周期，避免弹出控制台窗口，同时保留 `tailnet-core.exe` 的直接 CLI 能力。
 - `tailnet.exe`：Flutter Windows 桌面端，负责窗口、托盘、设置界面和 core 生命周期管理。
-- 桌面端启动 core 后通过随机 Bearer token 访问 `127.0.0.1` 上的控制 API；代理端口只监听环回地址。
+- 桌面端启动 core 后通过随机 Bearer token 访问 `127.0.0.1` 上的控制 API；修改敏感设置、退出登录和切换出口节点还需管理员密码签发的短时内存令牌。代理端口只监听环回地址。
 
 ## 功能
 
@@ -44,8 +44,10 @@ tailnet.exe (Flutter 桌面端) -- 本地控制 API（Bearer token）--> tailnet
 - 系统托盘状态图标与提示随状态变化；关闭窗口隐藏到托盘，菜单支持显示主窗口、打开设置和优雅退出。
 - 开机自启（当前用户 HKCU Run）、启动最小化到托盘、记忆并校正窗口位置/大小、一键打开日志/配置目录。
 - `/api/health` 与状态页健康摘要：版本、连接/网卡/代理/转发状态、协议列表、Go 内存与默认 512 MiB `GOMEMLIMIT`。
-- 无头 CLI `tailnet-core.exe status` / `logout`（控制台子系统，可在 PowerShell/终端直接等待并取得退出码），通过 `%APPDATA%\tailnet\control.session.json` 访问本机控制 API。
-- 配置原子写入、单实例锁、日志 10 MiB 轮转；日志不记录 authKey、控制 token 或代理密码。
+- 无头 CLI `tailnet-core.exe status` / `logout`（控制台子系统，可在 PowerShell/终端直接等待并取得退出码），通过 AES-GCM 加密的 `%APPDATA%\tailnet\control.session.json` 访问本机控制 API；`logout` 从终端或标准输入读取管理员密码以换取短时管理员令牌。
+- 配置与 Tailscale 节点状态静态加密：`config.json`、`tailscaled.state`、`security.json` 和 `control.session.json` 使用 AES-256-GCM 加密信封，密钥由 Windows DPAPI 保护的 `vault.key` 自动解锁；旧明文配置/状态首次启动时先写入加密 `.v1.bak` 再替换，之后明文文件一律 fail-closed。
+- 管理员密码：首次修改敏感设置时设置，使用 Argon2id 校验，连续 5 次错误限速 30 秒；正确密码只换取 5 分钟有效的内存管理员令牌，不落盘。忘记密码可在设置中重置安全数据并重新填写 Tailnet 凭据。
+- 配置与状态原子加密写入、单实例锁、日志 10 MiB 轮转；日志和 CLI 输出不记录 authKey、控制 token、管理员密码或代理密码。
 - Inno Setup 用户态安装包，提供开始菜单快捷方式、可选桌面快捷方式和卸载入口；另提供免安装 ZIP，解压后直接运行 `tailnet.exe`。
 
 ## 仓库结构
@@ -84,7 +86,7 @@ Release 同时提供安装包与免安装 ZIP，任选其一：
 
 启动后：
 
-1. 在设置中选择网卡并保存。
+1. 在设置中选择网卡并保存；首次敏感操作会要求设置管理员密码（8–256 字节且不能为空白）。
 2. 完成 tailnet 登录后，将浏览器或应用的 HTTP 代理设置为 `http://127.0.0.1:7891`；支持 SOCKS5 的应用也可指向同一地址。
 
 > 如果仓库尚未发布 Release，或需要从源码验证，可按下一节本地构建。安装包和免安装 ZIP 都只包含程序文件，配置、Tailscale 状态、日志与界面偏好统一保存在 `%APPDATA%\tailnet`；卸载或删除解压目录不会自动删除该目录。免安装版如已开启开机自启，移动解压目录后原 HKCU Run 值仍指向旧路径（设置会显示为关闭）；请从新位置启动 `tailnet.exe` 并重新开启“开机自启”开关以写入当前路径。
@@ -125,19 +127,24 @@ pwsh -NoProfile -File tool/build_windows.ps1 -Configuration Release
 
 ### 首次配置与登录
 
-1. 启动 `tailnet.exe`。首次启动若未选择网卡，请进入设置页选择一个处于启用状态、拥有非环回单播地址的网卡并保存。
+1. 启动 `tailnet.exe`。首次启动若未选择网卡，请进入设置页选择一个处于启用状态、拥有非环回单播地址的网卡并保存；首次敏感操作会先要求设置管理员密码。
 2. 保存后 core 会启动本地控制 API，并按所选网卡启动 tsnet 运行时。在状态页点击登录，打开或复制 `authUrl` 在浏览器中完成 tailnet 授权；新登录链接可按设置自动打开一次。
 3. 等待状态从 `needs_login` / `needs_approval` 进入 `running`。如果 tailnet 管理端要求设备审批，需要先在管理端批准。
 4. 运行时进入 `running` 且网卡绑定成功后，本地代理才会在设置中的监听地址（默认 `127.0.0.1:7891`）开始监听。
 5. 可在设置中填写 `authKey` 用于无人值守登录；退出登录会清除保存的 `authKey`。
+6. 后续修改设置、退出登录或切换出口节点会在需要时弹出“管理员解锁”；正确密码在内存中保持 5 分钟有效。开机自启不会弹出密码框，会自动解密现有配置和节点状态并保持现有配置。
 
 数据目录默认为 `%APPDATA%\tailnet`：
 
-- 配置：`%APPDATA%\tailnet\config.json`
-- Tailscale 状态：`%APPDATA%\tailnet\state`
+- 主密钥：`%APPDATA%\tailnet\vault.key`（由 Windows DPAPI 当前用户保护随机 32 字节主密钥和 `securityConfigured` 标记，不弹窗）
+- 配置：`%APPDATA%\tailnet\config.json`（AES-GCM 加密信封；旧明文迁移备份为同目录 `config.json.v1.bak`，同样加密）
+- Tailscale 状态：`%APPDATA%\tailnet\state`，其中节点身份文件 `tailscaled.state` 使用 AES-GCM 加密（旧明文备份为同目录 `tailscaled.state.v1.bak`，同样加密）；`tsnet` 写入该目录的其他辅助缓存文件不在本层加密范围内
+- 管理员安全数据：`%APPDATA%\tailnet\security.json`（加密保存 Argon2id 密码校验数据）
 - 日志：`%APPDATA%\tailnet\tailnet-core.log`（超过 10 MiB 轮转为 `tailnet-core.log.old`）
-- 控制会话：`%APPDATA%\tailnet\control.session.json`（`0600`，正常退出删除）
+- 控制会话：`%APPDATA%\tailnet\control.session.json`（AES-GCM 加密信封，`0600` 尽力收紧，正常退出删除）
 - 界面偏好：`%APPDATA%\tailnet\ui-preferences.json`
+
+`vault.key` 丢失或损坏会导致已加密的配置、节点状态和管理员安全数据无法解密，core 会按 fail-closed 处理；必须先恢复原 `vault.key`（或自行清理损坏的加密文件后重新配置），因此不要把 `vault.key` 单独复制到其他 Windows 账户或机器。`vault.key` 仍可用时，忘记管理员密码可在设置中重置安全数据并重新填写 Tailnet 凭据。
 
 ### 浏览器与应用代理设置
 
@@ -183,7 +190,7 @@ curl.exe --proxy socks5h://127.0.0.1:7891 http://<tailnet-host>/
 | 代理认证 | `proxyAuth` | 全空 | `{"username","password","passwordFile"}`。启用时用户名必填，密码与密码文件二选一；HTTP 使用 Basic，SOCKS5 使用 RFC 1929。 |
 | 主机名 | `hostname` | 空 | tailnet 中显示的设备名；留空使用默认值。 |
 | 控制服务器 | `controlUrl` | 空 | 留空使用 Tailscale 默认控制服务器；如填写，必须是带 host 的 http/https 绝对 URL。 |
-| 认证密钥 | `authKey` | 空 | 用于无人值守登录；保存到 `config.json`，日志不记录，退出登录时清除。 |
+| 认证密钥 | `authKey` | 空 | 用于无人值守登录；仅加密保存在 `config.json`，API/CLI/日志均脱敏，退出登录时清除。 |
 | 状态目录 | `stateDir` | 空 | 留空使用 `%APPDATA%\tailnet\state`。 |
 | 临时节点 | `ephemeral` | `false` | 是否注册为临时节点。 |
 
@@ -191,7 +198,7 @@ curl.exe --proxy socks5h://127.0.0.1:7891 http://<tailnet-host>/
 
 ### 无头 CLI
 
-桌面端通过 `TAILNET_CONTROL_TOKEN` 与 `--control-listen 127.0.0.1:0` 启动 core。独立运行或排查时可使用 CLI，会话文件由正在运行的 core 写入并在正常退出时删除：
+桌面端通过 `TAILNET_CONTROL_TOKEN` 与 `--control-listen 127.0.0.1:0` 启动 core。独立运行或排查时可使用 CLI，会话文件由正在运行的 core 写成加密信封，并在正常退出时删除。`status` 使用本机 DPAPI 保护的 `vault.key` 自动解密会话；`logout` 还会提示输入管理员密码（TTY 无回显，非 TTY 从 stdin 读取一行），先调用 `/api/admin/unlock` 换取短时管理员令牌，再调用 `POST /api/logout`。密码不会作为命令行参数或写入磁盘：
 
 ```powershell
 tailnet-core.exe status
@@ -199,7 +206,7 @@ tailnet-core.exe logout
 tailnet-core.exe status --data-dir "$env:APPDATA\tailnet"
 ```
 
-CLI 将 API JSON 输出到 stdout；缺失/过期会话、连接失败或非 2xx 响应会把可读错误写到 stderr 并以非零码退出。`logout` 的 `409` 等 API 错误会映射为可读消息。stdout/stderr 都不会打印控制 token。
+CLI 将 API JSON 输出到 stdout；缺失/损坏/过期会话、连接失败或非 2xx 响应会把可读错误写到 stderr 并以非零码退出。`logout` 的错误密码 `403`、限速 `429`、状态错误 `409` 等 API 错误会映射为可读消息。stdout/stderr 都不会打印控制 token、管理员令牌或管理员密码。
 
 核心在环境变量未设置 `GOMEMLIMIT` 时默认应用 512 MiB Go 内存上限；设置 `GOMEMLIMIT` 可覆盖默认值（`GOGC` 保持运行时默认）。基准与测量记录见 [docs/performance.md](docs/performance.md)。
 
@@ -210,8 +217,10 @@ CLI 将 API JSON 输出到 stdout；缺失/过期会话、连接失败或非 2xx
 - **Fail-closed**：选定的 Windows 网卡消失、断开或不再满足条件时，core 会停止 tsnet 并关闭主代理和所有转发，不会回退到其他网卡；若同名网卡的接口 Index 改变，也会先关闭旧绑定再按新 Index 重启；网卡恢复后才重试。
 - **目标限制**：即使开启 `allowPublic`，也会拒绝环回、未指定、组播和链路本地目标；tailnet ACL、exit node 与子网路由策略仍由 Tailscale 侧决定。
 - **代理认证默认关闭**：`127.0.0.1:7891` 默认无客户端认证，同一台机器上的进程可以使用它；请将本机账户视为受信任边界。可在设置中启用 HTTP Basic / SOCKS5 RFC 1929 认证，密码也可来自受限的密码文件；固定 TCP 转发不套用主代理认证。
-- **本地控制面**：控制 API 仅监听环回地址，使用随机 Bearer token、拒绝带 `Origin` 的请求并校验 `Host`。`control.session.json` 供本机无障碍 CLI 使用，以 `0600` 尽力收紧权限并在正常退出时删除；不要共享数据目录。
-- **authKey 存储**：填写 `authKey` 后会以明文保存在 `%APPDATA%\tailnet\config.json`；v0.1 未接入 Windows 凭据管理器或 DPAPI。建议使用最小权限、可撤销或临时密钥，并用 Windows 账户权限保护数据目录。
+- **本地控制面与管理员密码**：控制 API 仅监听环回地址，使用随机 Bearer token、拒绝带 `Origin` 的请求并校验 `Host`。修改设置（`PUT /api/settings`）、退出登录（`POST /api/logout`）和切换出口节点（`POST /api/exit-node`）还必须携带 `X-Tailnet-Admin-Token`；管理员令牌是随机 32 字节、仅驻留内存、5 分钟有效且最多保留 32 个。`GET /api/security`、`POST /api/admin/setup`、`POST /api/admin/unlock` 和忘记密码恢复端点 `POST /api/admin/reset` 仍只要求核心 Bearer token，其中 reset 必须提交精确的 `{"confirm":"RESET"}`。`control.session.json` 是加密信封，以 `0600` 尽力收紧权限并在正常退出时删除；不要共享数据目录。
+- **静态加密与自动解锁**：`config.json`、`tailscaled.state`、`security.json` 和 `control.session.json` 使用 AES-256-GCM 信封；`vault.key` 通过 Windows DPAPI 当前用户保护（`CRYPTPROTECT_UI_FORBIDDEN`，不弹窗），内部保存随机 32 字节主密钥与 `securityConfigured` 标记，各用途密钥通过 HMAC-SHA256 派生。GCM AAD 绑定格式、算法、用途和规范化绝对路径（Windows 上不区分大小写），因此复制/调换配置或 state 文件、或换目录使用都会认证失败。旧明文配置/状态只在首次没有既有 vault 的启动中先写入加密 `.v1.bak`，再原子替换；既有 vault 之后，明文文件一律 fail-closed。启动和开机自启会自动解密现有配置和节点状态，不要求输入管理员密码。
+- **管理员密码与恢复**：管理员密码要求 8–256 字节且非空白，使用 Argon2id（默认 64 MiB、3 次、4 线程、16 字节随机盐）哈希后存入加密 `security.json`；`vault.key` 中受 DPAPI 保护的 `securityConfigured` 标记防止仅删除或改写 `security.json`/外层标记来静默绕过。连续 5 次错误会限速 30 秒。忘记密码时可在设置页“安全”区重置安全数据：清除 `config.json` 及备份、`security.json`、节点 `tailscaled.state` 及备份、`tailscaled.log.conf`，随后需重新设置管理员密码并填写 Tailnet 凭据；重置保留 `vault.key`、轮转日志和界面偏好。
+- **威胁模型边界**：这层保护用于阻止其他进程/agent 直接读取明文配置、复制节点状态或绕过管理员密码调用敏感控制 API，但不是不同 Windows 用户隔离或内核级防篡改。同一 Windows 用户（或管理员）下的代码仍可调用 DPAPI、运行 `tailnet-core.exe`、读取进程内存或逆向客户端，从而可能绕过应用层限制；`tsnet` 在状态目录内写入的非身份辅助缓存文件也不在本层加密范围。`/api/admin/reset` 是无旧密码的恢复入口，仅由核心 Bearer token、回环限制和 `RESET` 确认保护。
 - **日志与密钥**：`tailnet-core.exe` 的 stdout 只输出启动就绪行；后续日志写入 stderr 和轮转的 `tailnet-core.log`，不会记录 authKey、控制 token、代理密码或密码文件内容。CLI 与错误信息也不打印 token。
 - **代码签名**：v0.1 构建未配置代码签名；Windows SmartScreen 可能对本地或 CI 产物发出提示。
 - **卸载数据**：安装包卸载或删除免安装 ZIP 解压目录都只移除程序文件，`%APPDATA%\tailnet` 保留；如不再需要，请手动删除该目录。

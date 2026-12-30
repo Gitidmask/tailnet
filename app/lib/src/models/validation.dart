@@ -340,6 +340,7 @@ ProxyAuthValidation validateProxyAuthForm({
   required String username,
   required String password,
   required String passwordFile,
+  bool passwordSet = false,
 }) {
   if (!enabled) {
     return const ProxyAuthValidation();
@@ -363,8 +364,8 @@ ProxyAuthValidation validateProxyAuthForm({
       trimmedFile.contains('\x00')) {
     passwordFileError = '密码文件路径不能包含换行或空字符';
   }
-  final hasPassword = password.isNotEmpty;
   final hasPasswordFile = trimmedFile.isNotEmpty;
+  final hasPassword = password.isNotEmpty || (passwordSet && !hasPasswordFile);
   if (hasPassword && hasPasswordFile) {
     generalError = '密码和密码文件只能填写一个';
   } else if (!hasPassword && !hasPasswordFile) {

@@ -724,4 +724,97 @@ void main() {
       expect(find.textContaining('explorer failed'), findsOneWidget);
     },
   );
+
+  testWidgets('sensitive save prompts for the administrator password', (
+    tester,
+  ) async {
+    final api = FakeTailnetApi()
+      ..adminSession = false
+      ..passwordConfigured = true
+      ..adminPassword = 'secret-pass';
+    await _openSettings(tester, api: api);
+
+    await _tapVisible(tester, find.byKey(const Key('allow-public-switch')));
+    await _tapVisible(tester, find.byKey(const Key('settings-save')));
+    await tester.pumpAndSettle();
+    expect(find.byKey(const Key('admin-password-dialog')), findsOneWidget);
+    expect(api.settingsPatches, isEmpty);
+
+    await tester.enterText(
+      find.byKey(const Key('admin-password-field')),
+      'secret-pass',
+    );
+    await tester.tap(find.byKey(const Key('admin-password-submit')));
+    await tester.pumpAndSettle();
+    expect(api.unlockCalls, 1);
+    expect(api.settingsPatches.single, {'allowPublic': true});
+    expect(find.byKey(const Key('admin-password-dialog')), findsNothing);
+  });
+
+  testWidgets(
+    'first sensitive save creates a confirmed administrator password',
+    (tester) async {
+      final api = FakeTailnetApi()
+        ..adminSession = false
+        ..passwordConfigured = false;
+      await _openSettings(tester, api: api);
+
+      await _tapVisible(tester, find.byKey(const Key('accept-routes-switch')));
+      await _tapVisible(tester, find.byKey(const Key('settings-save')));
+      await tester.pumpAndSettle();
+      expect(find.byKey(const Key('admin-password-dialog')), findsOneWidget);
+      expect(
+        find.byKey(const Key('admin-password-confirm-field')),
+        findsOneWidget,
+      );
+
+      await tester.enterText(
+        find.byKey(const Key('admin-password-field')),
+        'new-admin-password',
+      );
+      await tester.enterText(
+        find.byKey(const Key('admin-password-confirm-field')),
+        'new-admin-password',
+      );
+      await tester.tap(find.byKey(const Key('admin-password-submit')));
+      await tester.pumpAndSettle();
+      expect(api.setupCalls, 1);
+      expect(api.adminPassword, 'new-admin-password');
+      expect(api.settingsPatches.single, {'acceptRoutes': true});
+    },
+  );
+
+  testWidgets('security reset requires RESET confirmation and clears config', (
+    tester,
+  ) async {
+    final api = FakeTailnetApi()..adminSession = false;
+    await _openSettings(tester, api: api);
+
+    await _tapVisible(tester, find.byKey(const Key('security-reset-button')));
+    await tester.pumpAndSettle();
+    expect(find.byKey(const Key('security-reset-dialog')), findsOneWidget);
+    await tester.enterText(
+      find.byKey(const Key('security-reset-confirm-field')),
+      'reset',
+    );
+    await tester.tap(find.byKey(const Key('security-reset-confirm')));
+    await tester.pumpAndSettle();
+    expect(api.resetCalls, 0);
+    expect(find.byKey(const Key('security-reset-dialog')), findsOneWidget);
+
+    await tester.enterText(
+      find.byKey(const Key('security-reset-confirm-field')),
+      'RESET',
+    );
+    await tester.tap(find.byKey(const Key('security-reset-confirm')));
+    await tester.pumpAndSettle();
+    expect(api.resetCalls, 1);
+    expect(
+      tester
+          .widget<Text>(find.byKey(const Key('settings-interface-value')))
+          .data,
+      '未选择网卡（仅控制 API）',
+    );
+    expect(find.textContaining('安全数据已重置'), findsOneWidget);
+  });
 }

@@ -1,17 +1,22 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
+
+	"github.com/Gitidmask/tailnet/core/internal/secure"
 )
 
 const (
 	controlSessionFilename = "control.session.json"
 	maxControlSessionBytes = 64 << 10
+	controlSessionPurpose  = "control-session"
 )
 
 type controlSession struct {
@@ -26,48 +31,25 @@ func controlSessionPath(dataDir string) string {
 	return filepath.Join(dataDir, controlSessionFilename)
 }
 
-func writeControlSession(path, control, token string) error {
+func writeControlSession(path string, vault *secure.Vault, control, token string) error {
 	if strings.TrimSpace(control) == "" || token == "" {
 		return errors.New("control session requires control address and token")
+	}
+	if vault == nil {
+		return errors.New("control session vault is required")
 	}
 	payload, err := json.Marshal(controlSession{Control: control, Token: token})
 	if err != nil {
 		return fmt.Errorf("encode control session: %w", err)
 	}
 	payload = append(payload, '\n')
-
-	dir := filepath.Dir(path)
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return fmt.Errorf("create session directory %s: %w", dir, err)
-	}
-	_ = os.Chmod(dir, 0o700)
-	tmp, err := os.CreateTemp(dir, ".control-session-*.tmp")
+	sealed, err := vault.Seal(controlSessionPurpose, path, payload)
 	if err != nil {
-		return fmt.Errorf("create temporary control session: %w", err)
+		return fmt.Errorf("encrypt control session: %w", err)
 	}
-	tmpName := tmp.Name()
-	cleanup := func() {
-		_ = tmp.Close()
-		_ = os.Remove(tmpName)
+	if err := secure.WriteFileAtomic(path, sealed, 0o600); err != nil {
+		return fmt.Errorf("save control session %s: %w", path, err)
 	}
-	_ = tmp.Chmod(0o600)
-	if _, err := tmp.Write(payload); err != nil {
-		cleanup()
-		return fmt.Errorf("write temporary control session: %w", err)
-	}
-	if err := tmp.Sync(); err != nil {
-		cleanup()
-		return fmt.Errorf("sync temporary control session: %w", err)
-	}
-	if err := tmp.Close(); err != nil {
-		_ = os.Remove(tmpName)
-		return fmt.Errorf("close temporary control session: %w", err)
-	}
-	if err := os.Rename(tmpName, path); err != nil {
-		_ = os.Remove(tmpName)
-		return fmt.Errorf("replace control session %s: %w", path, err)
-	}
-	_ = os.Chmod(path, 0o600)
 	return nil
 }
 
@@ -78,7 +60,7 @@ func removeControlSession(path string) error {
 	return nil
 }
 
-func readControlSession(path string) (controlSession, error) {
+func readControlSession(path string, vault *secure.Vault) (controlSession, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
@@ -89,8 +71,26 @@ func readControlSession(path string) (controlSession, error) {
 	if len(data) > maxControlSessionBytes {
 		return controlSession{}, fmt.Errorf("invalid control session file %s: too large", path)
 	}
+	if vault == nil {
+		return controlSession{}, errors.New("invalid control session: vault is unavailable")
+	}
+	if !secure.IsSealed(data) {
+		return controlSession{}, fmt.Errorf("invalid control session file %s: plaintext or malformed session rejected", path)
+	}
+	plaintext, err := vault.Open(controlSessionPurpose, path, data)
+	if err != nil {
+		return controlSession{}, fmt.Errorf("invalid control session file %s: authentication failed", path)
+	}
+	if len(plaintext) > maxControlSessionBytes {
+		return controlSession{}, fmt.Errorf("invalid control session file %s: too large", path)
+	}
 	var session controlSession
-	if err := json.Unmarshal(data, &session); err != nil {
+	decoder := json.NewDecoder(bytes.NewReader(plaintext))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&session); err != nil {
+		return controlSession{}, fmt.Errorf("invalid control session file %s: malformed JSON", path)
+	}
+	if err := decoder.Decode(&struct{}{}); !errors.Is(err, io.EOF) {
 		return controlSession{}, fmt.Errorf("invalid control session file %s: malformed JSON", path)
 	}
 	if strings.TrimSpace(session.Control) == "" {

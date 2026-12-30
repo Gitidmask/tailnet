@@ -21,12 +21,14 @@ import (
 	"github.com/Gitidmask/tailnet/core/internal/bind"
 	"github.com/Gitidmask/tailnet/core/internal/config"
 	"github.com/Gitidmask/tailnet/core/internal/runtime"
+	"github.com/Gitidmask/tailnet/core/internal/security"
 )
 
 const (
 	maxBodyBytes       = 1 << 20
 	controlReadTimeout = 10 * time.Second
 	shutdownTimeout    = 5 * time.Second
+	AdminTokenHeader   = "X-Tailnet-Admin-Token"
 )
 
 type Service interface {
@@ -41,8 +43,17 @@ type Service interface {
 	Shutdown(context.Context) error
 }
 
+type AdminController interface {
+	PasswordConfigured() bool
+	SetupAdminPassword(string) (string, time.Time, error)
+	UnlockAdmin(string) (string, time.Time, error)
+	ValidateAdminToken(string) bool
+	ResetSecurity(context.Context) error
+}
+
 type Server struct {
 	service    Service
+	admin      AdminController
 	token      string
 	listenAddr string
 	logger     *log.Logger
@@ -52,12 +63,13 @@ type Server struct {
 	server   *http.Server
 }
 
-func NewServer(service Service, token, listenAddr string, logger *log.Logger) *Server {
+func NewServer(service Service, admin AdminController, token, listenAddr string, logger *log.Logger) *Server {
 	if logger == nil {
 		logger = log.New(io.Discard, "", 0)
 	}
 	return &Server{
 		service:    service,
+		admin:      admin,
 		token:      token,
 		listenAddr: listenAddr,
 		logger:     logger,
@@ -78,7 +90,7 @@ func (s *Server) Start() error {
 		return err
 	}
 	srv := &http.Server{
-		Handler:           NewHandler(s.service, s.token, port, s.logger),
+		Handler:           NewHandler(s.service, s.admin, s.token, port, s.logger),
 		ReadHeaderTimeout: controlReadTimeout,
 	}
 
@@ -131,17 +143,19 @@ func listenerPort(addr net.Addr) (int, error) {
 
 type handler struct {
 	service Service
+	admin   AdminController
 	token   string
 	port    int
 	logger  *log.Logger
 }
 
-func NewHandler(service Service, token string, port int, logger *log.Logger) http.Handler {
+func NewHandler(service Service, admin AdminController, token string, port int, logger *log.Logger) http.Handler {
 	if logger == nil {
 		logger = log.New(io.Discard, "", 0)
 	}
 	return &handler{
 		service: service,
+		admin:   admin,
 		token:   token,
 		port:    port,
 		logger:  logger,
@@ -189,6 +203,30 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		h.handleStatus(w, r)
+	case "/api/security":
+		if r.Method != http.MethodGet {
+			h.writeError(w, http.StatusNotFound, "not found")
+			return
+		}
+		h.handleSecurityGet(w)
+	case "/api/admin/setup":
+		if r.Method != http.MethodPost {
+			h.writeError(w, http.StatusNotFound, "not found")
+			return
+		}
+		h.handleAdminSetup(w, r)
+	case "/api/admin/unlock":
+		if r.Method != http.MethodPost {
+			h.writeError(w, http.StatusNotFound, "not found")
+			return
+		}
+		h.handleAdminUnlock(w, r)
+	case "/api/admin/reset":
+		if r.Method != http.MethodPost {
+			h.writeError(w, http.StatusNotFound, "not found")
+			return
+		}
+		h.handleAdminReset(w, r)
 	case "/api/settings":
 		switch r.Method {
 		case http.MethodGet:
@@ -254,6 +292,29 @@ func (h *handler) authorized(r *http.Request) bool {
 		return false
 	}
 	return subtle.ConstantTimeCompare([]byte(parts[1]), []byte(h.token)) == 1
+}
+
+func (h *handler) adminAuthorized(r *http.Request) bool {
+	if h.admin == nil {
+		return false
+	}
+	values := r.Header.Values(AdminTokenHeader)
+	if len(values) != 1 {
+		return false
+	}
+	return h.admin.ValidateAdminToken(strings.TrimSpace(values[0]))
+}
+
+func (h *handler) requireAdmin(w http.ResponseWriter, r *http.Request) bool {
+	if h.admin == nil {
+		h.writeError(w, http.StatusServiceUnavailable, "administrator security is unavailable")
+		return false
+	}
+	if !h.adminAuthorized(r) {
+		h.writeError(w, http.StatusForbidden, "administrator password required")
+		return false
+	}
+	return true
 }
 
 type healthMemory struct {
@@ -370,23 +431,31 @@ func (h *handler) handleStatus(w http.ResponseWriter, r *http.Request) {
 		h.writeError(w, http.StatusInternalServerError, "status unavailable")
 		return
 	}
-	h.writeJSON(w, http.StatusOK, status)
+	redacted := *status
+	redacted.Secrets = status.Config.SecretPresence()
+	redacted.Config = status.Config.Redacted()
+	h.writeJSON(w, http.StatusOK, &redacted)
 }
 
 func (h *handler) handleSettingsGet(w http.ResponseWriter) {
 	cfg, dataDir, configPath := h.service.Settings()
 	h.writeJSON(w, http.StatusOK, struct {
-		Config     config.Config `json:"config"`
-		DataDir    string        `json:"dataDir"`
-		ConfigPath string        `json:"configPath"`
+		Config     config.Config         `json:"config"`
+		Secrets    config.SecretPresence `json:"secrets"`
+		DataDir    string                `json:"dataDir"`
+		ConfigPath string                `json:"configPath"`
 	}{
-		Config:     cfg,
+		Config:     cfg.Redacted(),
+		Secrets:    cfg.SecretPresence(),
 		DataDir:    dataDir,
 		ConfigPath: configPath,
 	})
 }
 
 func (h *handler) handleSettingsPut(w http.ResponseWriter, r *http.Request) {
+	if !h.requireAdmin(w, r) {
+		return
+	}
 	var patch config.Patch
 	if !h.decodeJSON(w, r, &patch) {
 		return
@@ -404,6 +473,104 @@ func (h *handler) handleSettingsPut(w http.ResponseWriter, r *http.Request) {
 	h.writeStatus(w, status)
 }
 
+func (h *handler) handleSecurityGet(w http.ResponseWriter) {
+	if h.admin == nil {
+		h.writeError(w, http.StatusServiceUnavailable, "administrator security is unavailable")
+		return
+	}
+	h.writeJSON(w, http.StatusOK, struct {
+		PasswordConfigured bool `json:"passwordConfigured"`
+	}{PasswordConfigured: h.admin.PasswordConfigured()})
+}
+
+func (h *handler) handleAdminSetup(w http.ResponseWriter, r *http.Request) {
+	if h.admin == nil {
+		h.writeError(w, http.StatusServiceUnavailable, "administrator security is unavailable")
+		return
+	}
+	var request struct {
+		Password string `json:"password"`
+	}
+	if !h.decodeJSON(w, r, &request) {
+		return
+	}
+	token, expires, err := h.admin.SetupAdminPassword(request.Password)
+	if err != nil {
+		switch {
+		case errors.Is(err, security.ErrWeakPassword):
+			h.writeError(w, http.StatusBadRequest, security.ErrWeakPassword.Error())
+		case errors.Is(err, security.ErrPasswordAlreadySet):
+			h.writeError(w, http.StatusConflict, security.ErrPasswordAlreadySet.Error())
+		default:
+			h.writeError(w, http.StatusInternalServerError, "configure administrator password")
+		}
+		return
+	}
+	h.writeAdminToken(w, token, expires)
+}
+
+func (h *handler) handleAdminUnlock(w http.ResponseWriter, r *http.Request) {
+	if h.admin == nil {
+		h.writeError(w, http.StatusServiceUnavailable, "administrator security is unavailable")
+		return
+	}
+	var request struct {
+		Password string `json:"password"`
+	}
+	if !h.decodeJSON(w, r, &request) {
+		return
+	}
+	token, expires, err := h.admin.UnlockAdmin(request.Password)
+	if err != nil {
+		switch {
+		case errors.Is(err, security.ErrPasswordNotSet):
+			h.writeError(w, http.StatusConflict, security.ErrPasswordNotSet.Error())
+		case errors.Is(err, security.ErrInvalidPassword):
+			h.writeError(w, http.StatusForbidden, security.ErrInvalidPassword.Error())
+		case errors.Is(err, security.ErrRateLimited):
+			h.writeError(w, http.StatusTooManyRequests, security.ErrRateLimited.Error())
+		default:
+			h.writeError(w, http.StatusInternalServerError, "unlock administrator password")
+		}
+		return
+	}
+	h.writeAdminToken(w, token, expires)
+}
+
+func (h *handler) handleAdminReset(w http.ResponseWriter, r *http.Request) {
+	if h.admin == nil {
+		h.writeError(w, http.StatusServiceUnavailable, "administrator security is unavailable")
+		return
+	}
+	var request struct {
+		Confirm string `json:"confirm"`
+	}
+	if !h.decodeJSON(w, r, &request) {
+		return
+	}
+	if request.Confirm != "RESET" {
+		h.writeError(w, http.StatusBadRequest, "confirmation must be RESET")
+		return
+	}
+	if err := h.admin.ResetSecurity(r.Context()); err != nil {
+		h.writeError(w, http.StatusInternalServerError, "reset security data")
+		return
+	}
+	h.writeJSON(w, http.StatusOK, struct {
+		OK bool `json:"ok"`
+	}{OK: true})
+}
+
+func (h *handler) writeAdminToken(w http.ResponseWriter, token string, expires time.Time) {
+	h.writeJSON(w, http.StatusOK, struct {
+		Token     string `json:"token"`
+		ExpiresAt string `json:"expiresAt"`
+	}{
+		Token:     token,
+		ExpiresAt: expires.UTC().Format(time.RFC3339),
+	})
+}
+
 func (h *handler) handleLogin(w http.ResponseWriter, r *http.Request) {
 	if !h.consumeBody(w, r) {
 		return
@@ -418,6 +585,9 @@ func (h *handler) handleLogin(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *handler) handleLogout(w http.ResponseWriter, r *http.Request) {
+	if !h.requireAdmin(w, r) {
+		return
+	}
 	if !h.consumeBody(w, r) {
 		return
 	}
@@ -431,6 +601,9 @@ func (h *handler) handleLogout(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *handler) handleExitNode(w http.ResponseWriter, r *http.Request) {
+	if !h.requireAdmin(w, r) {
+		return
+	}
 	var request struct {
 		ExitNode *string `json:"exitNode"`
 	}
@@ -577,9 +750,12 @@ func (h *handler) writeStatus(w http.ResponseWriter, status *runtime.Status) {
 		h.writeError(w, http.StatusInternalServerError, "status unavailable")
 		return
 	}
+	redacted := *status
+	redacted.Secrets = status.Config.SecretPresence()
+	redacted.Config = status.Config.Redacted()
 	h.writeJSON(w, http.StatusOK, struct {
 		Status *runtime.Status `json:"status"`
-	}{Status: status})
+	}{Status: &redacted})
 }
 
 func (h *handler) writeJSON(w http.ResponseWriter, status int, payload any) {

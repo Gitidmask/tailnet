@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -17,6 +18,7 @@ import (
 
 	"github.com/Gitidmask/tailnet/core/internal/config"
 	"github.com/Gitidmask/tailnet/core/internal/instance"
+	"github.com/Gitidmask/tailnet/core/internal/secure"
 	"github.com/Gitidmask/tailnet/core/internal/server"
 )
 
@@ -80,6 +82,10 @@ func writeReady(writer io.Writer, control, proxy string) error {
 }
 
 func run(args []string, stdout, stderr io.Writer) int {
+	return runWithInput(args, os.Stdin, stdout, stderr)
+}
+
+func runWithInput(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	if stdout == nil {
 		stdout = io.Discard
 	}
@@ -87,7 +93,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 		stderr = io.Discard
 	}
 	if len(args) > 0 && isControlCLICommand(args[0]) {
-		return runControlCLI(args[0], args[1:], stdout, stderr)
+		return runControlCLI(args[0], args[1:], stdin, stdout, stderr)
 	}
 	opts, err := parseFlags(args, stderr)
 	if err != nil {
@@ -121,8 +127,18 @@ func runWithOptions(opts cliOptions, stdout, stderr io.Writer) (retErr error) {
 			return fmt.Errorf("resolve config path: %w", err)
 		}
 	}
-	cfg, loadErr := config.Load(configPath)
+	vault, err := secure.OpenVault(dataDir, nil)
+	if err != nil {
+		return err
+	}
+	cfg, loadErr := config.Peek(configPath, vault)
 	if loadErr != nil {
+		if errors.Is(loadErr, secure.ErrVaultKeyMissing) ||
+			errors.Is(loadErr, secure.ErrEnvelopeAuth) ||
+			errors.Is(loadErr, secure.ErrEnvelopeInvalid) ||
+			errors.Is(loadErr, secure.ErrPlaintextRejected) {
+			return loadErr
+		}
 		cfg = config.Default()
 	}
 	stateDir := config.StateDir(cfg, dataDir)
@@ -166,6 +182,7 @@ func runWithOptions(opts cliOptions, stdout, stderr io.Writer) (retErr error) {
 		ControlListen: opts.ControlListen,
 		ControlToken:  token,
 		Logger:        logger,
+		Vault:         vault,
 	})
 	if err != nil {
 		logger.Printf("tailnet-core: %v", err)
@@ -177,7 +194,7 @@ func runWithOptions(opts cliOptions, stdout, stderr io.Writer) (retErr error) {
 	}
 	controlAddr := app.ControlAddress()
 	sessionPath := controlSessionPath(dataDir)
-	if err := writeControlSession(sessionPath, controlAddr, token); err != nil {
+	if err := writeControlSession(sessionPath, vault, controlAddr, token); err != nil {
 		_ = app.Shutdown(context.Background())
 		return err
 	}

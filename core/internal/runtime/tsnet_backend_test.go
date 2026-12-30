@@ -11,8 +11,20 @@ import (
 	"testing"
 	"time"
 
+	"github.com/metacubex/tailscale/ipn"
+
 	"github.com/Gitidmask/tailnet/core/internal/config"
 )
+
+type testStateStore struct{}
+
+func (testStateStore) ReadState(ipn.StateKey) ([]byte, error) {
+	return nil, ipn.ErrStateNotExist
+}
+
+func (testStateStore) WriteState(ipn.StateKey, []byte) error {
+	return nil
+}
 
 func TestNewTSNetServerUsesBoundNetworking(t *testing.T) {
 	t.Setenv("TS_NO_LOGS_NO_SUPPORT", "")
@@ -24,13 +36,16 @@ func TestNewTSNetServerUsesBoundNetworking(t *testing.T) {
 	stateDir := filepath.Join(t.TempDir(), "state")
 	logger := log.New(&bytes.Buffer{}, "", 0)
 
-	server := newTSNetServer(validIface(), cfg, stateDir, logger)
+	server := newTSNetServer(validIface(), cfg, stateDir, testStateStore{}, logger)
 	if server == nil {
 		t.Fatal("newTSNetServer returned nil")
 	}
 	if server.Dir != stateDir || server.Hostname != cfg.Hostname || server.AuthKey != cfg.AuthKey ||
 		server.ControlURL != cfg.ControlURL || server.Ephemeral != cfg.Ephemeral {
 		t.Fatalf("server fields = Dir:%q Hostname:%q ControlURL:%q Ephemeral:%v", server.Dir, server.Hostname, server.ControlURL, server.Ephemeral)
+	}
+	if server.Store == nil {
+		t.Fatal("server.Store is nil, want encrypted state store")
 	}
 	if server.SystemDialer == nil || server.SystemPacketListener == nil || server.LookupHook == nil {
 		t.Fatal("tsnet server missing bound networking callbacks")
@@ -75,7 +90,7 @@ func TestNewTSNetServerUsesBoundNetworking(t *testing.T) {
 
 func TestTSNetBackendLifecycleGuards(t *testing.T) {
 	cfg := config.Default()
-	backend := newTSNetBackend(validIface(), cfg, filepath.Join(t.TempDir(), "state"), log.New(&bytes.Buffer{}, "", 0))
+	backend := newTSNetBackend(validIface(), cfg, filepath.Join(t.TempDir(), "state"), testStateStore{}, log.New(&bytes.Buffer{}, "", 0))
 	if backend == nil {
 		t.Fatal("newTSNetBackend returned nil")
 	}
@@ -94,7 +109,7 @@ func TestNewTSNetServerRedactsAuthKeyInLogs(t *testing.T) {
 	var output bytes.Buffer
 	cfg := config.Default()
 	cfg.AuthKey = "tskey-super-secret-value"
-	server := newTSNetServer(validIface(), cfg, filepath.Join(t.TempDir(), "state"), log.New(&output, "", 0))
+	server := newTSNetServer(validIface(), cfg, filepath.Join(t.TempDir(), "state"), testStateStore{}, log.New(&output, "", 0))
 	server.UserLogf("user log includes %s", cfg.AuthKey)
 	server.Logf("debug log includes %s", cfg.AuthKey)
 	if strings.Contains(output.String(), cfg.AuthKey) {

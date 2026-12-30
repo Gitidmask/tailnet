@@ -6,11 +6,13 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:path/path.dart' as p;
 import 'package:prism_ui/icons/icons.dart';
 import 'package:prism_ui/prism_ui.dart';
+import 'package:tailnet/src/core/api.dart';
 import 'package:tailnet/src/models/models.dart';
 import 'package:tailnet/src/state/preferences_controller.dart';
 import 'package:tailnet/src/state/providers.dart';
 import 'package:tailnet/src/state/tailnet_controller.dart';
 import 'package:tailnet/src/ui/glyphs.dart';
+import 'package:tailnet/src/ui/widgets/admin_password_dialog.dart';
 import 'package:tailnet/src/ui/widgets/common.dart';
 import 'package:tailnet/src/ui/widgets/option_picker.dart';
 
@@ -50,6 +52,7 @@ class SettingsPage extends ConsumerStatefulWidget {
 
 class _SettingsPageState extends ConsumerState<SettingsPage> {
   late Config _snapshot;
+  SecretPresence _snapshotSecrets = const SecretPresence();
   late String _interfaceName;
   late TextEditingController _listenAddr;
   late TextEditingController _hostname;
@@ -73,6 +76,8 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
   bool _refreshingInterfaces = false;
   bool _obscureAuthKey = true;
   bool _obscureProxyPassword = true;
+  bool _authKeySet = false;
+  bool _proxyPasswordSet = false;
   _Feedback? _feedback;
   String? _listenError;
   String? _controlUrlError;
@@ -86,7 +91,15 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
     final state = ref.read(tailnetControllerProvider);
     final config =
         state.status?.config ?? state.settings?.config ?? const Config();
+    final secrets =
+        state.status?.secrets ??
+        state.settings?.secrets ??
+        const SecretPresence();
     _snapshot = config;
+    _snapshotSecrets = secrets;
+    _authKeySet = secrets.authKeySet || config.authKey.isNotEmpty;
+    _proxyPasswordSet =
+        secrets.proxyPasswordSet || config.proxyAuth.password.isNotEmpty;
     _interfaceName = config.interfaceName.trim();
     _listenAddr = TextEditingController(text: config.listenAddr);
     _hostname = TextEditingController(text: config.hostname);
@@ -102,7 +115,7 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
     _allowPublic = config.allowPublic;
     _ephemeral = config.ephemeral;
     _exitNodeAllowLanAccess = config.exitNodeAllowLanAccess;
-    _proxyAuthEnabled = config.proxyAuth.enabled;
+    _proxyAuthEnabled = config.proxyAuth.enabled || _proxyPasswordSet;
     _forwards = _makeForwardDrafts(config.forwards);
     _forwardListenErrors = List<String?>.filled(_forwards.length, null);
     _forwardTargetErrors = List<String?>.filled(_forwards.length, null);
@@ -131,9 +144,13 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
     ];
   }
 
-  void _syncFromConfig(Config config) {
+  void _syncFromConfig(Config config, SecretPresence secrets) {
     final oldForwards = _forwards;
     _snapshot = config;
+    _snapshotSecrets = secrets;
+    _authKeySet = secrets.authKeySet || config.authKey.isNotEmpty;
+    _proxyPasswordSet =
+        secrets.proxyPasswordSet || config.proxyAuth.password.isNotEmpty;
     _interfaceName = config.interfaceName.trim();
     _listenAddr.text = config.listenAddr;
     _hostname.text = config.hostname;
@@ -147,7 +164,7 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
     _allowPublic = config.allowPublic;
     _ephemeral = config.ephemeral;
     _exitNodeAllowLanAccess = config.exitNodeAllowLanAccess;
-    _proxyAuthEnabled = config.proxyAuth.enabled;
+    _proxyAuthEnabled = config.proxyAuth.enabled || _proxyPasswordSet;
     _forwards = _makeForwardDrafts(config.forwards);
     _forwardListenErrors = List<String?>.filled(_forwards.length, null);
     _forwardTargetErrors = List<String?>.filled(_forwards.length, null);
@@ -201,7 +218,8 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
     if (hostname != _snapshot.hostname.trim()) {
       patch['hostname'] = hostname;
     }
-    if (authKey != _snapshot.authKey.trim()) {
+    if (!(_authKeySet && authKey.isEmpty) &&
+        authKey != _snapshot.authKey.trim()) {
       patch['authKey'] = authKey;
     }
     if (controlUrl != _snapshot.controlUrl.trim()) {
@@ -238,9 +256,53 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
       return;
     }
     setState(() {
-      _syncFromConfig(_snapshot);
+      _syncFromConfig(_snapshot, _snapshotSecrets);
       _feedback = null;
     });
+  }
+
+  Future<void> _confirmResetSecurity() async {
+    if (_saving) {
+      return;
+    }
+    final confirmed = await showFloatingDialog<bool>(
+      context: context,
+      child: const _SecurityResetDialog(),
+    );
+    if (confirmed != true || !mounted) {
+      return;
+    }
+    setState(() {
+      _saving = true;
+      _feedback = null;
+    });
+    try {
+      await ref.read(tailnetControllerProvider.notifier).resetSecurity();
+      if (!mounted) {
+        return;
+      }
+      final state = ref.read(tailnetControllerProvider);
+      final config =
+          state.status?.config ?? state.settings?.config ?? const Config();
+      final secrets =
+          state.status?.secrets ??
+          state.settings?.secrets ??
+          const SecretPresence();
+      setState(() {
+        _syncFromConfig(config, secrets);
+        _feedback = const _Feedback.success('安全数据已重置，请重新选择网卡并填写 Tailnet 凭据');
+      });
+    } catch (error) {
+      if (mounted) {
+        setState(
+          () => _feedback = _Feedback.error('重置失败：${errorTextOf(error)}'),
+        );
+      }
+    } finally {
+      if (mounted) {
+        setState(() => _saving = false);
+      }
+    }
   }
 
   bool _validateForwards() {
@@ -284,6 +346,7 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
       username: _proxyUsername.text,
       password: _proxyPassword.text,
       passwordFile: _proxyPasswordFile.text,
+      passwordSet: _proxyPasswordSet,
     );
     setState(() => _proxyAuthValidation = validation);
     return validation.isValid;
@@ -319,19 +382,51 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
       setState(() => _feedback = const _Feedback.info('没有需要保存的更改'));
       return;
     }
-    setState(() {
-      _saving = true;
-      _feedback = null;
-    });
     try {
-      await ref.read(tailnetControllerProvider.notifier).saveSettings(patch);
+      final controller = ref.read(tailnetControllerProvider.notifier);
+      if (!await ensureAdminUnlocked(context, ref)) {
+        if (mounted) {
+          setState(() => _feedback = const _Feedback.info('已取消管理员验证'));
+        }
+        return;
+      }
+      if (!mounted) {
+        return;
+      }
+      setState(() {
+        _saving = true;
+        _feedback = null;
+      });
+      try {
+        await controller.saveSettings(patch);
+      } on ApiException catch (error) {
+        if (error.statusCode != 403 || !mounted) {
+          rethrow;
+        }
+        setState(() => _saving = false);
+        if (!await ensureAdminUnlocked(context, ref)) {
+          if (mounted) {
+            setState(() => _feedback = const _Feedback.info('已取消管理员验证'));
+          }
+          return;
+        }
+        if (!mounted) {
+          return;
+        }
+        setState(() => _saving = true);
+        await controller.saveSettings(patch);
+      }
       if (!mounted) {
         return;
       }
       final state = ref.read(tailnetControllerProvider);
       final saved = state.status?.config ?? state.settings?.config ?? _snapshot;
+      final secrets =
+          state.status?.secrets ??
+          state.settings?.secrets ??
+          const SecretPresence();
       setState(() {
-        _syncFromConfig(saved);
+        _syncFromConfig(saved, secrets);
         _feedback = const _Feedback.success('设置已保存');
       });
     } catch (error) {
@@ -340,7 +435,7 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
       }
       setState(() => _feedback = _Feedback.error('保存失败：${errorTextOf(error)}'));
     } finally {
-      if (mounted) {
+      if (mounted && _saving) {
         setState(() => _saving = false);
       }
     }
@@ -362,10 +457,10 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
       if (!mounted) {
         return;
       }
-      final latest = ref.read(tailnetControllerProvider).settings?.config;
+      final latest = ref.read(tailnetControllerProvider).settings;
       if (latest != null) {
         setState(() {
-          _syncFromConfig(latest);
+          _syncFromConfig(latest.config, latest.secrets);
           _feedback = const _Feedback.success('已重新加载设置');
         });
       }
@@ -1004,7 +1099,7 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
                   key: const Key('proxy-auth-hint'),
                   level: NoticeLevel.info,
                   glyph: AppGlyphs.info,
-                  message: '代理仅监听回环地址；启用认证可防止本机其他用户或进程未经授权使用端口。凭据只保存在本机 config.json，不会写入日志。',
+                  message: '代理仅监听回环地址；启用认证可防止本机其他用户或进程未经授权使用端口。凭据仅加密保存在本机 config.json，不会写入日志。',
                 ),
               ),
               if (_proxyAuthEnabled) ...[
@@ -1050,7 +1145,7 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
                     enabled: !_saving,
                     obscureText: _obscureProxyPassword,
                     decoration: InputDecoration(
-                      hintText: '代理密码',
+                      hintText: _proxyPasswordSet ? '已保存，留空保持不变' : '代理密码',
                       errorText: _proxyAuthValidation.passwordError,
                       suffix: Padding(
                         padding: const EdgeInsets.only(right: 4),
@@ -1157,14 +1252,14 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
                   color: scheme.onSurfaceVariant,
                 ),
                 title: const Text('授权密钥'),
-                subtitle: const Text('可选。保存后用于自动登录，不会写入日志'),
+                subtitle: const Text('可选。加密保存后用于自动登录，不会写入日志'),
                 child: TextField(
                   key: const Key('auth-key-field'),
                   controller: _authKey,
                   enabled: !_saving,
                   obscureText: _obscureAuthKey,
                   decoration: InputDecoration(
-                    hintText: 'tskey-auth-…',
+                    hintText: _authKeySet ? '已保存，留空保持不变' : 'tskey-auth-…',
                     suffix: Padding(
                       padding: const EdgeInsets.only(right: 4),
                       child: ActionIconButton(
@@ -1421,6 +1516,62 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
               ),
             ],
             footer: '数据目录默认位于 %APPDATA%\\tailnet，状态目录默认位于其下的 state 子目录。',
+          ),
+          _section(
+            context,
+            title: '安全',
+            rows: [
+              Padding(
+                padding: const EdgeInsets.fromLTRB(16, 12, 16, 12),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    const NoticeBanner(
+                      key: Key('security-encryption-hint'),
+                      level: NoticeLevel.info,
+                      glyph: AppGlyphs.lockOpen,
+                      message: '配置、Tailscale 节点身份与管理密码校验数据均使用 AES-GCM 加密，主密钥由 Windows DPAPI 当前用户保护；修改敏感设置时需要管理员密码。',
+                    ),
+                    const SizedBox(height: 12),
+                    Row(
+                      children: [
+                        Expanded(
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Text(
+                                '重置安全数据',
+                                style: AppTextStyle.body
+                                    .of(context, emphasized: true)
+                                    .copyWith(color: scheme.onSurface),
+                              ),
+                              const SizedBox(height: 2),
+                              Text(
+                                '忘记管理员密码时使用：清除加密配置、管理员密码和 Tailscale 节点状态，保留桌面偏好，然后重新填写 Tailnet 凭据。',
+                                style: AppTextStyle.footnote
+                                    .of(context)
+                                    .copyWith(color: scheme.onSurfaceVariant),
+                              ),
+                            ],
+                          ),
+                        ),
+                        const SizedBox(width: 12),
+                        OutlinedButton(
+                          key: const Key('security-reset-button'),
+                          onPressed: _saving
+                              ? null
+                              : () => unawaited(_confirmResetSecurity()),
+                          child: const Text('重置'),
+                        ),
+                      ],
+                    ),
+                  ],
+                ),
+              ),
+            ],
+            footer: '重置不会删除日志与界面偏好，但会清除已保存的 Tailnet 授权密钥和节点身份。',
           ),
           Padding(
             padding: const EdgeInsets.only(top: 16),
@@ -1691,6 +1842,75 @@ class _FormRow extends StatelessWidget {
           ),
           if (child != null)
             Padding(padding: const EdgeInsets.only(top: 10), child: child),
+        ],
+      ),
+    );
+  }
+}
+
+class _SecurityResetDialog extends StatefulWidget {
+  const _SecurityResetDialog();
+
+  @override
+  State<_SecurityResetDialog> createState() => _SecurityResetDialogState();
+}
+
+class _SecurityResetDialogState extends State<_SecurityResetDialog> {
+  final TextEditingController _confirm = TextEditingController();
+  String? _error;
+
+  @override
+  void dispose() {
+    _confirm.dispose();
+    super.dispose();
+  }
+
+  void _submit() {
+    if (_confirm.text.trim() != 'RESET') {
+      setState(() => _error = '请输入 RESET 以确认重置');
+      return;
+    }
+    Navigator.of(context).pop(true);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return AlertDialog(
+      key: const Key('security-reset-dialog'),
+      title: '重置安全数据',
+      destructive: true,
+      hasFields: true,
+      actions: [
+        TextButton(
+          key: const Key('security-reset-cancel'),
+          onPressed: () => Navigator.of(context).pop(false),
+          child: const Text('取消'),
+        ),
+        FilledButton(
+          key: const Key('security-reset-confirm'),
+          onPressed: _submit,
+          child: const Text('重置'),
+        ),
+      ],
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          const Text(
+            '此操作会清除加密配置、管理员密码、Tailnet 授权密钥和节点状态，且无法撤销。请重新选择网卡并填写 Tailnet 凭据。',
+          ),
+          const SizedBox(height: 12),
+          TextField(
+            key: const Key('security-reset-confirm-field'),
+            controller: _confirm,
+            autofocus: true,
+            decoration: const InputDecoration(hintText: '输入 RESET 确认'),
+            onSubmitted: (_) => _submit(),
+          ),
+          if (_error != null) ...[
+            const SizedBox(height: 10),
+            Text(_error!, key: const Key('security-reset-error')),
+          ],
         ],
       ),
     );

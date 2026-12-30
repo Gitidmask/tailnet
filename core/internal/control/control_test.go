@@ -20,9 +20,11 @@ import (
 	"github.com/Gitidmask/tailnet/core/internal/bind"
 	"github.com/Gitidmask/tailnet/core/internal/config"
 	"github.com/Gitidmask/tailnet/core/internal/runtime"
+	"github.com/Gitidmask/tailnet/core/internal/security"
 )
 
 const testControlToken = "test-control-token"
+const testAdminToken = "test-admin-token"
 const testControlPort = 8080
 
 type fakeService struct {
@@ -60,6 +62,79 @@ type fakeService struct {
 	shutdownStarted chan struct{}
 	shutdownRelease chan struct{}
 	shutdownErr     error
+}
+
+type fakeAdmin struct {
+	mu         sync.Mutex
+	configured bool
+	tokens     map[string]bool
+	setupErr   error
+	unlockErr  error
+	resetErr   error
+	resetCalls int
+}
+
+func newFakeAdmin() *fakeAdmin {
+	return &fakeAdmin{tokens: map[string]bool{testAdminToken: true}}
+}
+
+func (f *fakeAdmin) PasswordConfigured() bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.configured
+}
+
+func (f *fakeAdmin) SetupAdminPassword(password string) (string, time.Time, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.setupErr != nil {
+		return "", time.Time{}, f.setupErr
+	}
+	if f.configured {
+		return "", time.Time{}, security.ErrPasswordAlreadySet
+	}
+	if len(password) < 8 {
+		return "", time.Time{}, security.ErrWeakPassword
+	}
+	f.configured = true
+	token := "setup-admin-token"
+	f.tokens[token] = true
+	return token, time.Now().Add(5 * time.Minute), nil
+}
+
+func (f *fakeAdmin) UnlockAdmin(password string) (string, time.Time, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.unlockErr != nil {
+		return "", time.Time{}, f.unlockErr
+	}
+	if !f.configured {
+		return "", time.Time{}, security.ErrPasswordNotSet
+	}
+	if password != "correct-password" {
+		return "", time.Time{}, security.ErrInvalidPassword
+	}
+	token := "unlocked-admin-token"
+	f.tokens[token] = true
+	return token, time.Now().Add(5 * time.Minute), nil
+}
+
+func (f *fakeAdmin) ValidateAdminToken(token string) bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.tokens[token]
+}
+
+func (f *fakeAdmin) ResetSecurity(context.Context) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.resetCalls++
+	if f.resetErr != nil {
+		return f.resetErr
+	}
+	f.configured = false
+	clear(f.tokens)
+	return nil
 }
 
 func (f *fakeService) Interfaces() ([]bind.InterfaceInfo, error) {
@@ -189,13 +264,14 @@ func newFakeHandler(service *fakeService) http.Handler {
 	if service == nil {
 		service = &fakeService{status: sampleStatus()}
 	}
-	return NewHandler(service, testControlToken, testControlPort, log.New(io.Discard, "", 0))
+	return NewHandler(service, newFakeAdmin(), testControlToken, testControlPort, log.New(io.Discard, "", 0))
 }
 
 func validRequest(method, target string, body string) *http.Request {
 	req := httptest.NewRequest(method, target, strings.NewReader(body))
 	req.Host = "127.0.0.1:8080"
 	req.Header.Set("Authorization", "Bearer "+testControlToken)
+	req.Header.Set(AdminTokenHeader, testAdminToken)
 	return req
 }
 
@@ -569,7 +645,7 @@ func TestShutdownRespondsBeforeServiceReturns(t *testing.T) {
 
 func TestServerLifecycleAndLoopbackHost(t *testing.T) {
 	service := &fakeService{status: sampleStatus()}
-	server := NewServer(service, testControlToken, "127.0.0.1:0", log.New(io.Discard, "", 0))
+	server := NewServer(service, newFakeAdmin(), testControlToken, "127.0.0.1:0", log.New(io.Discard, "", 0))
 	if err := server.Start(); err != nil {
 		t.Fatalf("Start() = %v", err)
 	}
@@ -611,7 +687,7 @@ func TestServerLifecycleAndLoopbackHost(t *testing.T) {
 		t.Fatal("control listener still accepts after Shutdown")
 	}
 
-	invalid := NewServer(service, testControlToken, "0.0.0.0:0", log.New(io.Discard, "", 0))
+	invalid := NewServer(service, newFakeAdmin(), testControlToken, "0.0.0.0:0", log.New(io.Discard, "", 0))
 	if err := invalid.Start(); err == nil {
 		t.Fatal("Start(non-loopback) = nil, want error")
 	}

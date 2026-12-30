@@ -15,6 +15,8 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+
+	"github.com/Gitidmask/tailnet/core/internal/secure"
 )
 
 const (
@@ -23,6 +25,8 @@ const (
 	MaxForwards          = 64
 	MaxProxyAuthBytes    = 255
 	MaxPasswordFileBytes = 4096
+	StoragePurpose       = "config"
+	LegacyBackupSuffix   = ".v1.bak"
 )
 
 type Forward struct {
@@ -62,6 +66,24 @@ type Config struct {
 	ProxyAuth              ProxyAuth `json:"proxyAuth"`
 }
 
+type SecretPresence struct {
+	AuthKey       bool `json:"authKeySet"`
+	ProxyPassword bool `json:"proxyPasswordSet"`
+}
+
+func (c Config) SecretPresence() SecretPresence {
+	return SecretPresence{
+		AuthKey:       c.AuthKey != "",
+		ProxyPassword: c.ProxyAuth.Password != "",
+	}
+}
+
+func (c Config) Redacted() Config {
+	c.AuthKey = ""
+	c.ProxyAuth.Password = ""
+	return c
+}
+
 type FieldError struct {
 	Field   string `json:"field"`
 	Message string `json:"message"`
@@ -99,13 +121,23 @@ type Patch struct {
 }
 
 type Store struct {
-	mu   sync.RWMutex
-	path string
-	cfg  Config
+	mu      sync.RWMutex
+	path    string
+	vault   *secure.Vault
+	initErr error
+	cfg     Config
 }
 
 func NewStore(path string, cfg Config) *Store {
-	return &Store{path: path, cfg: cloneConfig(cfg)}
+	vault, err := secure.OpenVault(filepath.Dir(path), nil)
+	if err != nil {
+		return &Store{path: path, initErr: err, cfg: cloneConfig(cfg)}
+	}
+	return NewStoreWithVault(path, cfg, vault)
+}
+
+func NewStoreWithVault(path string, cfg Config, vault *secure.Vault) *Store {
+	return &Store{path: path, vault: vault, cfg: cloneConfig(cfg)}
 }
 
 func (s *Store) Path() string {
@@ -121,7 +153,13 @@ func (s *Store) Current() Config {
 func (s *Store) Save(cfg Config) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if err := Save(s.path, cfg); err != nil {
+	if s.initErr != nil {
+		return s.initErr
+	}
+	if s.vault == nil {
+		return errors.New("config vault is not initialized")
+	}
+	if err := saveWithVault(s.path, s.vault, cfg); err != nil {
 		return err
 	}
 	s.cfg = cloneConfig(cfg)
@@ -133,8 +171,33 @@ func (s *Store) ClearAuthKey() error {
 	defer s.mu.Unlock()
 	next := s.cfg
 	next.AuthKey = ""
-	s.cfg = next
-	return Save(s.path, next)
+	if s.initErr != nil {
+		return s.initErr
+	}
+	if s.vault == nil {
+		return errors.New("config vault is not initialized")
+	}
+	if err := saveWithVault(s.path, s.vault, next); err != nil {
+		return err
+	}
+	s.cfg = cloneConfig(next)
+	return nil
+}
+
+func (s *Store) Reset() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var errs []error
+	for _, target := range []string{s.path, s.path + LegacyBackupSuffix} {
+		if err := os.Remove(target); err != nil && !errors.Is(err, os.ErrNotExist) {
+			errs = append(errs, fmt.Errorf("remove %s: %w", target, err))
+		}
+	}
+	if len(errs) > 0 {
+		return errors.Join(errs...)
+	}
+	s.cfg = Default()
+	return nil
 }
 
 func Default() Config {
@@ -146,6 +209,28 @@ func Default() Config {
 }
 
 func Load(path string) (Config, error) {
+	vault, err := secure.OpenVault(filepath.Dir(path), nil)
+	if err != nil {
+		return Config{}, fmt.Errorf("open config vault: %w", err)
+	}
+	return loadWithVault(path, vault)
+}
+
+func OpenStore(path string, vault *secure.Vault) (*Store, error) {
+	if vault == nil {
+		return nil, errors.New("config vault is required")
+	}
+	cfg, err := loadWithVault(path, vault)
+	if err != nil {
+		return nil, err
+	}
+	return NewStoreWithVault(path, cfg, vault), nil
+}
+
+func Peek(path string, vault *secure.Vault) (Config, error) {
+	if vault == nil {
+		return Config{}, errors.New("config vault is required")
+	}
 	data, err := os.ReadFile(path)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
@@ -153,55 +238,86 @@ func Load(path string) (Config, error) {
 		}
 		return Config{}, fmt.Errorf("read config %s: %w", path, err)
 	}
+	if secure.IsSealed(data) {
+		plaintext, err := vault.Open(StoragePurpose, path, data)
+		if err != nil {
+			return Config{}, fmt.Errorf("decrypt config %s: %w", path, err)
+		}
+		return parseConfig(path, plaintext)
+	}
+	if vault.Existed() {
+		return Config{}, fmt.Errorf("%w: %s", secure.ErrPlaintextRejected, path)
+	}
+	return parseConfig(path, data)
+}
+
+func Save(path string, cfg Config) error {
+	vault, err := secure.OpenVault(filepath.Dir(path), nil)
+	if err != nil {
+		return fmt.Errorf("open config vault: %w", err)
+	}
+	return saveWithVault(path, vault, cfg)
+}
+
+func loadWithVault(path string, vault *secure.Vault) (Config, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return Default(), nil
+		}
+		return Config{}, fmt.Errorf("read config %s: %w", path, err)
+	}
+	if secure.IsSealed(data) {
+		plaintext, err := vault.Open(StoragePurpose, path, data)
+		if err != nil {
+			return Config{}, fmt.Errorf("decrypt config %s: %w", path, err)
+		}
+		return parseConfig(path, plaintext)
+	}
+	if vault.Existed() {
+		return Config{}, fmt.Errorf("%w: %s", secure.ErrPlaintextRejected, path)
+	}
+	cfg, err := parseConfig(path, data)
+	if err != nil {
+		return Config{}, err
+	}
+	backupPath := path + LegacyBackupSuffix
+	backup, err := vault.Seal(StoragePurpose, backupPath, data)
+	if err != nil {
+		return Config{}, fmt.Errorf("encrypt legacy config backup: %w", err)
+	}
+	if err := secure.WriteFileAtomic(backupPath, backup, 0o600); err != nil {
+		return Config{}, fmt.Errorf("save legacy config backup: %w", err)
+	}
+	if err := saveWithVault(path, vault, cfg); err != nil {
+		return Config{}, fmt.Errorf("migrate legacy config: %w", err)
+	}
+	return normalized(cfg), nil
+}
+
+func parseConfig(path string, data []byte) (Config, error) {
 	cfg := Default()
 	if err := json.Unmarshal(data, &cfg); err != nil {
 		return Config{}, fmt.Errorf("parse config %s: %w", path, err)
 	}
-	cfg = normalized(cfg)
-	return cfg, nil
+	return normalized(cfg), nil
 }
 
-func Save(path string, cfg Config) error {
+func saveWithVault(path string, vault *secure.Vault, cfg Config) error {
+	if vault == nil {
+		return errors.New("config vault is required")
+	}
 	cfg = normalized(cfg)
 	data, err := json.MarshalIndent(cfg, "", "  ")
 	if err != nil {
 		return fmt.Errorf("encode config: %w", err)
 	}
 	data = append(data, '\n')
-
-	dir := filepath.Dir(path)
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return fmt.Errorf("create config directory %s: %w", dir, err)
-	}
-	_ = os.Chmod(dir, 0o700)
-	tmp, err := os.CreateTemp(dir, ".config-*.tmp")
+	sealed, err := vault.Seal(StoragePurpose, path, data)
 	if err != nil {
-		return fmt.Errorf("create temporary config: %w", err)
+		return fmt.Errorf("encrypt config: %w", err)
 	}
-	tmpName := tmp.Name()
-	cleanup := func() {
-		_ = tmp.Close()
-		_ = os.Remove(tmpName)
-	}
-	_ = tmp.Chmod(0o600)
-	if _, err := tmp.Write(data); err != nil {
-		cleanup()
-		return fmt.Errorf("write temporary config: %w", err)
-	}
-	if err := tmp.Sync(); err != nil {
-		cleanup()
-		return fmt.Errorf("sync temporary config: %w", err)
-	}
-	if err := tmp.Close(); err != nil {
-		_ = os.Remove(tmpName)
-		return fmt.Errorf("close temporary config: %w", err)
-	}
-	if err := os.Rename(tmpName, path); err != nil {
-		_ = os.Remove(tmpName)
-		return fmt.Errorf("replace config %s: %w", path, err)
-	}
-	_ = os.Chmod(path, 0o600)
-	return nil
+	return secure.WriteFileAtomic(path, sealed, 0o600)
 }
 
 func normalized(cfg Config) Config {
@@ -696,6 +812,21 @@ func ApplyPatch(base Config, patch Patch) Config {
 	}
 	next.Forwards = append([]Forward{}, next.Forwards...)
 	return next
+}
+
+func PreserveMaskedProxyPassword(previous Config, patch Patch) Patch {
+	if patch.ProxyAuth == nil {
+		return patch
+	}
+	next := *patch.ProxyAuth
+	if next.Password == "" &&
+		next.PasswordFile == "" &&
+		next.Username != "" &&
+		previous.ProxyAuth.Password != "" {
+		next.Password = previous.ProxyAuth.Password
+	}
+	patch.ProxyAuth = &next
+	return patch
 }
 
 func AllowPublicChanged(before, after Config) bool {

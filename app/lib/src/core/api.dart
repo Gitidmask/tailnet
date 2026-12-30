@@ -15,6 +15,8 @@ class ApiException implements Exception {
 }
 
 abstract class TailnetApi {
+  bool get hasAdminSession;
+
   Future<CoreStatus> fetchStatus();
 
   Future<CoreHealth> fetchHealth();
@@ -22,6 +24,14 @@ abstract class TailnetApi {
   Future<List<InterfaceInfo>> fetchInterfaces();
 
   Future<SettingsResponse> fetchSettings();
+
+  Future<SecurityStatus> fetchSecurity();
+
+  Future<void> setupAdminPassword(String password);
+
+  Future<void> unlockAdmin(String password);
+
+  Future<void> resetSecurity();
 
   Future<CoreStatus> updateSettings(Map<String, Object?> patch);
 
@@ -43,11 +53,13 @@ class HttpTailnetApi implements TailnetApi {
     required String controlAddress,
     required this.token,
     HttpClient? httpClient,
+    DateTime Function()? now,
     this.requestTimeout = const Duration(seconds: 10),
     this.statusTimeout = const Duration(seconds: 5),
     this.shutdownTimeout = const Duration(seconds: 3),
   }) : _baseUri = _parseControlAddress(controlAddress),
-       _client = httpClient ?? HttpClient() {
+       _client = httpClient ?? HttpClient(),
+       _now = now ?? DateTime.now {
     _client.connectionTimeout = requestTimeout;
   }
 
@@ -57,6 +69,23 @@ class HttpTailnetApi implements TailnetApi {
   final Duration shutdownTimeout;
   final Uri _baseUri;
   final HttpClient _client;
+  final DateTime Function() _now;
+  String? _adminToken;
+  DateTime? _adminTokenExpiresAt;
+
+  @override
+  bool get hasAdminSession {
+    final token = _adminToken;
+    final expiresAt = _adminTokenExpiresAt;
+    if (token == null || expiresAt == null) {
+      return false;
+    }
+    if (!_now().toUtc().isBefore(expiresAt.toUtc())) {
+      _clearAdminSession();
+      return false;
+    }
+    return true;
+  }
 
   static Uri _parseControlAddress(String controlAddress) {
     final trimmed = controlAddress.trim();
@@ -77,6 +106,7 @@ class HttpTailnetApi implements TailnetApi {
     String path, {
     Object? body,
     required Duration timeout,
+    bool admin = false,
   }) async {
     HttpClientRequest? request;
     try {
@@ -85,6 +115,9 @@ class HttpTailnetApi implements TailnetApi {
         request = req;
         req.headers.set(HttpHeaders.authorizationHeader, 'Bearer $token');
         req.headers.set(HttpHeaders.acceptHeader, 'application/json');
+        if (admin && hasAdminSession) {
+          req.headers.set('X-Tailnet-Admin-Token', _adminToken!);
+        }
         if (body != null) {
           req.headers.contentType = ContentType.json;
           req.write(jsonEncode(body));
@@ -118,15 +151,20 @@ class HttpTailnetApi implements TailnetApi {
     String path, {
     Object? body,
     Duration? timeout,
+    bool admin = false,
   }) async {
     final response = await _send(
       method,
       path,
       body: body,
       timeout: timeout ?? requestTimeout,
+      admin: admin,
     );
     final decoded = _decodeObject(response.body);
     if (response.statusCode < 200 || response.statusCode >= 300) {
+      if (admin && response.statusCode == 403) {
+        _clearAdminSession();
+      }
       final serverError = decoded?['error'];
       final message = serverError is String && serverError.trim().isNotEmpty
           ? serverError.trim()
@@ -208,8 +246,45 @@ class HttpTailnetApi implements TailnetApi {
   }
 
   @override
+  Future<SecurityStatus> fetchSecurity() async {
+    return SecurityStatus.fromJson(
+      await _requestJson('GET', '/api/security', timeout: statusTimeout),
+    );
+  }
+
+  @override
+  Future<void> setupAdminPassword(String password) async {
+    _storeAdminSession(
+      await _requestJson(
+        'POST',
+        '/api/admin/setup',
+        body: {'password': password},
+      ),
+    );
+  }
+
+  @override
+  Future<void> unlockAdmin(String password) async {
+    _storeAdminSession(
+      await _requestJson(
+        'POST',
+        '/api/admin/unlock',
+        body: {'password': password},
+      ),
+    );
+  }
+
+  @override
+  Future<void> resetSecurity() async {
+    await _requestJson('POST', '/api/admin/reset', body: {'confirm': 'RESET'});
+    _clearAdminSession();
+  }
+
+  @override
   Future<CoreStatus> updateSettings(Map<String, Object?> patch) async {
-    return _statusOf(await _requestJson('PUT', '/api/settings', body: patch));
+    return _statusOf(
+      await _requestJson('PUT', '/api/settings', body: patch, admin: true),
+    );
   }
 
   @override
@@ -219,7 +294,7 @@ class HttpTailnetApi implements TailnetApi {
 
   @override
   Future<void> logout() async {
-    await _requestJson('POST', '/api/logout');
+    await _requestJson('POST', '/api/logout', admin: true);
   }
 
   @override
@@ -229,6 +304,7 @@ class HttpTailnetApi implements TailnetApi {
         'POST',
         '/api/exit-node',
         body: {'exitNode': exitNode},
+        admin: true,
       ),
     );
   }
@@ -253,6 +329,26 @@ class HttpTailnetApi implements TailnetApi {
 
   @override
   void close() {
+    _clearAdminSession();
     _client.close(force: true);
+  }
+
+  void _storeAdminSession(Map<String, Object?> response) {
+    final rawToken = response['token'];
+    if (rawToken is! String || rawToken.trim().isEmpty) {
+      throw const ApiException('管理员令牌响应无效');
+    }
+    final rawExpires = response['expiresAt'];
+    var expiresAt = rawExpires is String
+        ? DateTime.tryParse(rawExpires)?.toUtc()
+        : null;
+    expiresAt ??= _now().toUtc().add(const Duration(minutes: 5));
+    _adminToken = rawToken.trim();
+    _adminTokenExpiresAt = expiresAt;
+  }
+
+  void _clearAdminSession() {
+    _adminToken = null;
+    _adminTokenExpiresAt = null;
   }
 }

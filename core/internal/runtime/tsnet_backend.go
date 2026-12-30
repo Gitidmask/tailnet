@@ -13,6 +13,7 @@ import (
 	"sync"
 
 	"github.com/metacubex/tailscale/envknob"
+	"github.com/metacubex/tailscale/ipn"
 	"github.com/metacubex/tailscale/tsnet"
 
 	"github.com/Gitidmask/tailnet/core/internal/bind"
@@ -27,14 +28,14 @@ type tsnetBackend struct {
 	authKey string
 }
 
-func newTSNetBackend(info bind.InterfaceInfo, cfg config.Config, stateDir string, logger *log.Logger) Backend {
+func newTSNetBackend(info bind.InterfaceInfo, cfg config.Config, stateDir string, store ipn.StateStore, logger *log.Logger) Backend {
 	return &tsnetBackend{
-		srv:     newTSNetServer(info, cfg, stateDir, logger),
+		srv:     newTSNetServer(info, cfg, stateDir, store, logger),
 		authKey: cfg.AuthKey,
 	}
 }
 
-func newTSNetServer(info bind.InterfaceInfo, cfg config.Config, stateDir string, logger *log.Logger) *tsnet.Server {
+func newTSNetServer(info bind.InterfaceInfo, cfg config.Config, stateDir string, store ipn.StateStore, logger *log.Logger) *tsnet.Server {
 	envknob.SetNoLogsNoSupport()
 	if logger == nil {
 		logger = log.New(io.Discard, "", 0)
@@ -56,6 +57,7 @@ func newTSNetServer(info bind.InterfaceInfo, cfg config.Config, stateDir string,
 	}
 	return &tsnet.Server{
 		Dir:        stateDir,
+		Store:      store,
 		Hostname:   cfg.Hostname,
 		AuthKey:    cfg.AuthKey,
 		ControlURL: cfg.ControlURL,
@@ -85,6 +87,9 @@ func (b *tsnetBackend) Start() error {
 	}
 	if b.srv == nil {
 		return errors.New("tsnet server is nil")
+	}
+	if b.srv.Store == nil {
+		return errors.New("encrypted state store is required")
 	}
 	if err := os.MkdirAll(b.srv.Dir, 0o700); err != nil {
 		return fmt.Errorf("create tsnet state directory %s: %w", b.srv.Dir, err)

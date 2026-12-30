@@ -263,6 +263,29 @@ void main() {
     );
   });
 
+  testWidgets('changing the exit node prompts for administrator unlock', (
+    tester,
+  ) async {
+    final api = FakeTailnetApi(status: testStatus(peers: _peers))
+      ..adminSession = false
+      ..passwordConfigured = true
+      ..adminPassword = 'secret-pass';
+    await _openDevices(tester, api: api);
+
+    await tester.tap(find.byKey(const Key('peer-exit-nas')));
+    await tester.pumpAndSettle();
+    expect(find.byKey(const Key('admin-password-dialog')), findsOneWidget);
+    expect(api.exitNodeCalls, isEmpty);
+
+    await tester.enterText(
+      find.byKey(const Key('admin-password-field')),
+      'secret-pass',
+    );
+    await tester.tap(find.byKey(const Key('admin-password-submit')));
+    await tester.pumpAndSettle();
+    expect(api.exitNodeCalls, ['nas']);
+  });
+
   testWidgets('existing exit node highlights the matching online peer', (
     tester,
   ) async {

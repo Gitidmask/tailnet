@@ -28,38 +28,47 @@ that prefix appears (20 s timeout), then polls `GET /api/status` every 1000 ms. 
 `POST /api/shutdown`, waits up to 3 s, then terminates the recorded process if needed.
 
 Data directory: `%APPDATA%\tailnet` (override with `--data-dir` or `TAILNET_DATA_DIR`). Config:
-`<dataDir>\config.json`. Tailscale state: `<dataDir>\state` unless `config.stateDir` is set.
+`<dataDir>\config.json` (encrypted envelope; see Security at rest). Tailscale state directory:
+`<dataDir>\state` unless `config.stateDir` is set; its identity store is
+`<stateDir>\tailscaled.state` (encrypted envelope). Other files that `tsnet` writes under
+`<stateDir>` are not encrypted by this layer.
 
 ### Headless CLI and session file
 
 After the control listener is ready and before emitting `TAILNET_READY`, the core atomically writes
-`<dataDir>\control.session.json` with mode `0600` (best effort):
+`<dataDir>\control.session.json` as a `tailnet-sealed-v1` envelope (purpose `control-session`,
+mode `0600` best effort). Its decrypted payload is:
 
 ```json
 {"control":"127.0.0.1:54321","token":"..."}
 ```
 
-The session file is removed on normal shutdown. A missing or stale file must produce a clear CLI
-error; the token must never be printed by the core or CLI.
+Plaintext or malformed session files are rejected fail-closed. The session file is removed on
+normal shutdown. A missing, corrupt, or stale file must produce a clear CLI error; the token must
+never be printed by the core or CLI.
 
 - `tailnet-core.exe status [--data-dir DIR]` sends `GET /api/status` with
   `Authorization: Bearer <token>` and writes the API JSON to stdout on 2xx.
-- `tailnet-core.exe logout [--data-dir DIR]` sends `POST /api/logout` the same way and writes the
-  API JSON to stdout on 2xx.
+- `tailnet-core.exe logout [--data-dir DIR]` reads the administrator password from stdin (no echo
+  on a TTY; otherwise one line), calls `POST /api/admin/unlock` for a short-lived admin token, then
+  sends `POST /api/logout` with both `Authorization: Bearer <token>` and
+  `X-Tailnet-Admin-Token`, and writes the API JSON to stdout on 2xx. The password is never accepted
+  as an argument or written to disk.
 - `--data-dir` defaults through `TAILNET_DATA_DIR` and `%APPDATA%\tailnet` using the same
   resolution as service mode. CLI requests use the session loopback address, do not follow
   redirects or environment proxies, and have bounded timeouts.
 - Non-2xx responses, connection failures, malformed responses, and missing/stale sessions write a
-  readable message to stderr and exit nonzero. JSON error messages (for example `409` from
-  `logout`) are extracted from the API `{"error":"..."}` body.
+  readable message to stderr and exit nonzero. JSON error messages (for example `403`/`429` from
+  admin unlock or `409` from `logout`) are extracted from the API `{"error":"..."}` body.
 - Service mode `TAILNET_READY` output and behavior are unchanged.
 
 The core takes an exclusive process-lifetime lock at `<stateDir>\tailnet-core.lock` before starting
 the control API or runtime. A second core for the same state directory reports a clear error and
 exits nonzero without modifying existing state. `tailnet-core.log` rotates to
 `tailnet-core.log.old` when it exceeds 10 MiB (one old file retained). Config/state files use
-0600 permissions and directories 0700 on a best-effort basis. `authKey`, the control token, proxy
-passwords, and password-file contents must never appear in stdout, stderr, logs, or error strings.
+0600 permissions and directories 0700 on a best-effort basis. `authKey`, the control token, admin
+passwords/tokens, proxy passwords, and password-file contents must never appear in stdout, stderr,
+logs, or error strings.
 
 ## Config
 
@@ -103,19 +112,80 @@ passwords, and password-file contents must never appear in stdout, stderr, logs,
   bytes. `passwordFile` may be absolute or relative to the directory containing `config.json`,
   is limited to 4096 bytes, and has only one trailing CRLF/LF removed; an empty or unreadable
   file is an error. Credentials are compared in constant time.
-- `authKey` is never logged. Logout clears it in the saved config so a later start does not reuse it.
-- Config writes are atomic (temp file then rename).
+- `authKey` and `proxyAuth.password` are stored only inside the encrypted config; control API and
+  CLI output redact them, and logs must never contain them. Logout clears saved `authKey` so a
+  later start does not reuse it.
+- Config writes use the authenticated envelope and atomic replace described under Security at rest.
+
+## Security at rest
+
+Secret-bearing files under `<dataDir>` use the `tailnet-sealed-v1` envelope: AES-256-GCM with a
+fresh 12-byte nonce and JSON fields `format`, `version` (`1`), `algorithm` (`AES-256-GCM`),
+`purpose`, `nonce`, and `ciphertext`. GCM AAD binds format, version, algorithm, purpose, and the
+canonical absolute file path (case-insensitive on Windows), so ciphertext copied to another path or
+used for another purpose fails authentication. Writes use a same-directory temporary file, `fsync`,
+atomic rename, and `0600` best-effort permissions.
+
+- **Master key**: `<dataDir>\vault.key` stores a random 32-byte master key and the
+  `securityConfigured` marker inside a Windows DPAPI-protected payload (`CurrentUser`,
+  `CRYPTPROTECT_UI_FORBIDDEN`, so no UI prompt is shown). Per-purpose 32-byte keys are derived with
+  HMAC-SHA256. Non-Windows builds use a compile/test-only protector and must not be treated as a
+  production security boundary.
+- **Encrypted files**: `config.json` (purpose `config`), `security.json` (purpose `security`),
+  `control.session.json` (purpose `control-session`), and `<stateDir>\tailscaled.state` (key
+  derived for `state`, envelope purpose `tailscale-state`) are sealed. `security.json` contains an
+  Argon2id password hash, never a plaintext password. The core uses the DPAPI-unlocked vault to
+  decrypt config, security data, and state automatically, so normal startup and launch-at-login do
+  not prompt for the administrator password; CLI commands decrypt `control.session.json` through
+  the same vault.
+- **Legacy migration**: on service startup under the single-instance lock, and only when no
+  pre-existing vault key exists, an existing plaintext `config.json` or `tailscaled.state` is first
+  written to an encrypted `<file>.v1.bak` envelope (same purpose, backup path in AAD) and then
+  atomically replaced with the encrypted file. Once a vault exists, plaintext config/state is
+  rejected (`ErrPlaintextRejected` or authentication failure) instead of being migrated. A missing
+  or unreadable `vault.key` while encrypted config exists prevents startup; encrypted config or
+  state that cannot be authenticated blocks runtime startup with a fail-closed config error.
+- **Administrator security state**: `security.json` holds the Argon2id hash (default 64 MiB,
+  3 passes, 4 threads, 16-byte random salt) and is paired with the DPAPI-protected
+  `securityConfigured` marker in `vault.key`. If `security.json` is deleted or corrupted while
+  that marker is set, loading administrator security fails closed instead of silently disabling
+  the password. If neither file exists, the first sensitive action sets up a password.
+- **Secrets in responses and logs**: API responses replace `config.authKey` and
+  `config.proxyAuth.password` with `""` and report presence via
+  `secrets: {"authKeySet": bool, "proxyPasswordSet": bool}`. `tailnet-core.exe status` recursively
+  redacts token/secret-key fields. Logs must never record authKey, tokens, proxy passwords, or
+  password-file contents.
+- **Forgotten-password recovery**: `POST /api/admin/reset` with exact `{"confirm":"RESET"}` stops
+  the runtime and removes `<configPath>`, `<configPath>.v1.bak`, `<dataDir>\security.json`,
+  `<stateDir>\tailscaled.state`, `<stateDir>\tailscaled.state.v1.bak`, and
+  `<stateDir>\tailscaled.log.conf`, then clears saved config to defaults and clears the administrator
+  password and in-memory admin sessions. It preserves `vault.key`, rotation logs,
+  `ui-preferences.json`, and other non-identity `tsnet` files. The user must set an administrator
+  password again and re-enter Tailnet credentials/state. `/api/admin/reset` and bootstrap
+  `/api/admin/setup` intentionally require the core bearer token but not an existing admin token so
+  recovery and first setup remain possible.
+- **Boundary**: this at-rest protection is scoped to the current Windows user. A process running as
+  the same user (or an administrator) that can call DPAPI, run `tailnet-core.exe`, read process
+  memory, or reverse engineer the client may bypass the application-layer guard; this is not
+  separate-user isolation or OS-level anti-tamper. Auxiliary caches that `tsnet` writes under the
+  state directory are outside this encryption layer; the `ipn.StateStore` identity file is covered.
 
 ## Control API
 
 Loopback HTTP on `--control-listen` (default `127.0.0.1:0`). Every `/api/*` request needs
 `Authorization: Bearer <token>` (401 otherwise). Requests with any `Origin` header get 403. `Host`
 must be `127.0.0.1:<port>`, `localhost:<port>`, or `[::1]:<port>` (403 otherwise). Body limit 1 MiB.
-JSON errors are `{"error":"message"}` with status 400 (validation), 401, 403, 404, 409 (state),
-500, or 502 (dial/upstream).
+JSON errors are `{"error":"message"}` with status 400 (validation), 401, 403 (host/origin or missing
+admin authorization), 404, 409 (state), 429 (password rate limit), 500, 502 (dial/upstream), or
+503 (security unavailable).
 
-The control API is loopback-only and may return secret config fields in authenticated payloads so
-the local UI can edit them. Those values must never be logged.
+Sensitive mutations — `PUT /api/settings`, `POST /api/logout`, and `POST /api/exit-node` — also
+require `X-Tailnet-Admin-Token`. The token is issued only by `POST /api/admin/setup` or
+`POST /api/admin/unlock`, is a random 32-byte value held only in core memory, expires after 5
+minutes, and at most 32 unexpired sessions are retained. Missing, invalid, or expired admin tokens
+return 403. Read endpoints, `/api/login`, `/api/ping`, `/api/shutdown`, and the bootstrap/recovery
+endpoints (`/api/security`, `/api/admin/setup`, `/api/admin/unlock`, `/api/admin/reset`) require
+only the core bearer token. Responses never contain `authKey` or proxy passwords.
 
 ### `GET /api/health`
 
@@ -175,6 +245,7 @@ unavailable or on non-Windows platforms).
   "exitNode": "",
   "forwards": [],
   "config": { "...": "current config" },
+  "secrets": { "authKeySet": false, "proxyPasswordSet": false },
   "proxy": {
     "listening": false,
     "address": "127.0.0.1:7891",
@@ -210,15 +281,23 @@ unavailable or on non-Windows platforms).
 - `interface.available` reflects the selected interface; loss of it fails closed (stop tsnet and
   close the proxy; no fallback to another interface). If the interface name remains available but
   its Windows interface index changes, fail closed and restart against the new index.
+- `config` is redacted: `authKey` and `proxyAuth.password` are always `""`. `secrets` reports
+  whether those values are stored without disclosing them.
 
 ### `GET /api/settings`
 
-`200 {"config": {...}, "dataDir": "...", "configPath": "..."}`
+`200 {"config":{...},"secrets":{"authKeySet":false,"proxyPasswordSet":false},"dataDir":"...","configPath":"..."}`
+
+`config` is redacted in the same way as `GET /api/status`; `secrets` carries the presence flags.
 
 ### `PUT /api/settings`
 
-Body: partial top-level config fields. Validate syntax (400 on error), merge, save, apply. If present,
-`forwards` and `proxyAuth` replace their entire arrays/objects rather than merging nested fields.
+Requires `X-Tailnet-Admin-Token`. Body: partial top-level config fields. Validate syntax (400 on
+error), merge, save, apply. If present, `forwards` and `proxyAuth` replace their entire
+arrays/objects rather than merging nested fields. Omitted fields are preserved; an explicitly
+present `authKey: ""` clears the saved auth key. For a redacted UI, `proxyAuth` with a non-empty
+`username`, empty `password`, and empty `passwordFile` preserves the previously saved proxy
+password; otherwise the replacement object is validated as supplied.
 
 - Only `allowPublic` changed: update policy in place.
 - Only `listenAddr` changed: rebind proxy.
@@ -230,21 +309,58 @@ Body: partial top-level config fields. Validate syntax (400 on error), merge, sa
 - Runtime bind failures (missing interface, port in use) are reflected in `status.error`, not
   rejected by PUT.
 
-`200 {"status": <status>}`
+`200 {"status": <status>}` where `<status>` uses the same redacted config and `secrets` fields as
+`GET /api/status`.
+
+### `GET /api/security`
+
+Requires bearer auth. `200 {"passwordConfigured":false}`. `503` if administrator security is
+unavailable.
+
+### `POST /api/admin/setup`
+
+Requires bearer auth; no existing admin token is needed for first setup. Body:
+`{"password":"..."}`. The password must be 8–256 bytes and not blank; it is hashed with Argon2id
+and stored only inside encrypted `security.json`.
+
+- `200 {"token":"...","expiresAt":"2026-12-30T02:05:00Z"}` — `expiresAt` is RFC3339 UTC; the
+  token is the `X-Tailnet-Admin-Token` value for sensitive mutations.
+- `400` weak password; `409` administrator password already configured; `503` security unavailable.
+
+### `POST /api/admin/unlock`
+
+Requires bearer auth. Body: `{"password":"..."}`.
+
+- `200 {"token":"...","expiresAt":"..."}` — same short-lived admin token response as setup.
+- `409` administrator password is not configured; `403` invalid password; `429` rate limited.
+  Five failed attempts trigger a 30-second lockout; a successful unlock resets the failure state.
+
+### `POST /api/admin/reset`
+
+Requires bearer auth; intentionally does not require an existing admin token or password because it
+is the forgotten-password recovery path. Body: `{"confirm":"RESET"}` (exact match).
+
+- `200 {"ok":true}` after stopping the runtime and performing the cleanup listed under Security at
+  rest. The user must set a new administrator password and re-enter Tailnet credentials/state.
+- `400` confirmation is not exactly `RESET`; `503` security unavailable.
 
 ### `POST /api/login`
 
-Start interactive login (`StartLoginInteractive`). `200 {"ok":true}`; `409` when not running or
-unconfigured.
+Requires bearer auth only. Start interactive login (`StartLoginInteractive`).
+`200 {"ok":true}`; `409` when not running or unconfigured.
 
 ### `POST /api/logout`
 
-Log out, clear saved `authKey`, `200 {"ok":true}`; `409` when not running or unconfigured.
+Requires `X-Tailnet-Admin-Token`. Log out, clear saved `authKey`, `200 {"ok":true}`; `409` when not
+running or unconfigured; `403` when administrator authorization is missing or expired.
 
 ### `POST /api/exit-node`
 
+Requires `X-Tailnet-Admin-Token`.
 `{"exitNode":"peer-or-empty"}` saves the setting and applies exit-node prefs when running
-(empty clears the exit node). `200 {"status": <status>}`; 400 for invalid values.
+(empty clears the exit node). `200 {"status": <status>}`; `400` for invalid values; `403` when
+administrator authorization is missing or expired; `502` when applying prefs to a running backend
+fails.
 
 ### `POST /api/ping`
 
@@ -292,7 +408,9 @@ fail-closed stop. Both protocols use the same target policy and dialer.
 
 ## tsnet runtime
 
-- `tsnet.Server{Dir, Hostname, AuthKey, ControlURL, Ephemeral}` with:
+- `tsnet.Server{Dir, Store, Hostname, AuthKey, ControlURL, Ephemeral}` where `Store` is the
+  encrypted `securestate.Store` implementing `ipn.StateStore` over `<stateDir>\tailscaled.state`,
+  with:
   - `SystemDialer` = `net.Dialer.DialContext` with Windows interface control.
   - `SystemPacketListener` = `net.ListenConfig.ListenPacket` with the same interface control.
   - `LookupHook` = `net.Resolver{PreferGo: true, Dial: bound dialer}` so DNS also stays on the
@@ -300,6 +418,12 @@ fail-closed stop. Both protocols use the same target policy and dialer.
   - `envknob.SetNoLogsNoSupport()`; logs go to the log file, never stdout.
 - Resource ceiling: when `GOMEMLIMIT` is unset, the core applies a 512 MiB Go memory limit and
   logs it; a user-set `GOMEMLIMIT` environment variable overrides the default. `GOGC` is unchanged.
+- Identity persistence: `securestate.Store` loads/verifies the path-bound encrypted
+  `tailscaled.state` cache before the backend starts. `Start` refuses a missing store; tampered
+  ciphertext, ciphertext copied from another directory, or plaintext state after a vault exists
+  fails closed. With no pre-existing vault, legacy plaintext state is migrated once (encrypted
+  `.v1.bak` first, then atomic replacement). Writes re-seal the full cache with a fresh nonce and
+  atomic replace.
 - Interface control on Windows:
   - IPv4: `IP_UNICAST_IF` (31) with interface index in network byte order.
   - IPv6: `IPV6_UNICAST_IF` (31) with interface index in host byte order.
@@ -327,16 +451,26 @@ current status, Show, Settings, and Quit. Quit stops the sidecar before destroyi
 - Status: connection state, login button + clickable/copy/open auth URL, `needs_approval`
   guidance, auto-open once while pending and clear pending auth after `running`, logout, self
   addresses, MagicDNS suffix, selected interface, proxy address/protocols, version/health summary,
-  error banner; poll 1 s without overlapping requests.
+  error banner; poll 1 s without overlapping requests. Logout requires administrator
+  unlock/setup; cancelling leaves the session unchanged.
 - Devices: online/offline sections, hostname/OS/addresses, relay/direct, latency ping per peer,
   “ping all” with bounded concurrency/cancel, optional rx/tx/lastSeen, and exit-node dropdown only
-  listing `exitNodeOption=true` peers plus clear/manual fallback.
+  listing `exitNodeOption=true` peers plus clear/manual fallback. Switching the exit node requires
+  administrator unlock/setup.
 - Settings: interface selector with refresh, listen address, allow public, accept routes, exit node,
   hostname, auth key, control URL, ephemeral, TCP forwards editor, proxy-auth switch/user/password
   (with visibility toggle and optional password-file hint), “use default interface”, and open
-  log/config directory actions; Save applies via `PUT /api/settings`; errors shown. Desktop options
-  include launch at login (HKCU Run), start minimized to tray, and remembered clamped window
-  geometry.
+  log/config directory actions; Save requires administrator unlock/setup, applies via
+  `PUT /api/settings`, and re-prompts once if the admin token expires (`403`). Stored `authKey` and
+  proxy password are masked and an empty field means “keep unchanged”. A Security section displays
+  the encryption/boundary summary and offers “重置安全数据”, which requires typing `RESET` and
+  clears config/password/Tailscale state so Tailnet credentials can be entered again. Desktop
+  options include launch at login (HKCU Run), start minimized to tray, and remembered clamped
+  window geometry.
 - First launch with no interface selected: open on Settings or show a banner directing selection.
+- Administrator flow: `GET /api/security` decides whether the first sensitive action opens
+  “设置管理员密码” or “管理员解锁”. A valid in-memory admin session skips repeated dialogs until
+  its 5-minute expiry. Startup and launch-at-login never prompt and automatically decrypt existing
+  config/state with the DPAPI-protected vault key.
 - All network/file/process actions are asynchronous with loading/disabled/error states. At the
   minimum 920x640 window, pages scroll and never overflow.

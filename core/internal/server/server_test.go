@@ -30,6 +30,10 @@ import (
 )
 
 const serverTestToken = "server-test-token"
+const testAdminPassword = "test-admin-password-123"
+const testAdminHeader = "X-Tailnet-Admin-Token"
+
+var testAdminTokens sync.Map
 
 var testHTTPClient = &http.Client{
 	Transport: &http.Transport{Proxy: nil},
@@ -277,6 +281,7 @@ func controlCall(t *testing.T, app *App, method, path, body string) (int, []byte
 		t.Fatal(err)
 	}
 	req.Header.Set("Authorization", "Bearer "+serverTestToken)
+	req.Header.Set(testAdminHeader, testAdminTokenFor(t, app))
 	if body != "" {
 		req.Header.Set("Content-Type", "application/json")
 	}
@@ -290,6 +295,26 @@ func controlCall(t *testing.T, app *App, method, path, body string) (int, []byte
 		t.Fatal(err)
 	}
 	return resp.StatusCode, data
+}
+
+func testAdminTokenFor(t *testing.T, app *App) string {
+	t.Helper()
+	if token, ok := testAdminTokens.Load(app); ok {
+		return token.(string)
+	}
+	var token string
+	var err error
+	if app.PasswordConfigured() {
+		token, _, err = app.UnlockAdmin(testAdminPassword)
+	} else {
+		token, _, err = app.SetupAdminPassword(testAdminPassword)
+	}
+	if err != nil {
+		t.Fatalf("configure test administrator password: %v", err)
+	}
+	testAdminTokens.Store(app, token)
+	t.Cleanup(func() { testAdminTokens.Delete(app) })
+	return token
 }
 
 func decodeStatus(t *testing.T, data []byte) runtime.Status {

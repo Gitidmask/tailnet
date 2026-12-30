@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"encoding/json"
 	"errors"
@@ -9,10 +10,15 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"os"
 	"strings"
 	"time"
 
+	"golang.org/x/term"
+
 	"github.com/Gitidmask/tailnet/core/internal/config"
+	"github.com/Gitidmask/tailnet/core/internal/control"
+	"github.com/Gitidmask/tailnet/core/internal/secure"
 )
 
 const (
@@ -28,13 +34,13 @@ func isControlCLICommand(name string) bool {
 	return name == "status" || name == "logout"
 }
 
-func runControlCLI(command string, args []string, stdout, stderr io.Writer) int {
+func runControlCLI(command string, args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	opts, err := parseControlCLIOptions(command, args)
 	if err != nil {
 		_, _ = fmt.Fprintf(stderr, "tailnet-core %s: %v\n", command, err)
 		return 2
 	}
-	if err := executeControlCLI(command, opts, stdout); err != nil {
+	if err := executeControlCLI(command, opts, stdin, stdout, stderr); err != nil {
 		_, _ = fmt.Fprintf(stderr, "tailnet-core: %v\n", err)
 		return 1
 	}
@@ -55,24 +61,115 @@ func parseControlCLIOptions(command string, args []string) (controlCLIOptions, e
 	return opts, nil
 }
 
-func executeControlCLI(command string, opts controlCLIOptions, stdout io.Writer) (retErr error) {
+func executeControlCLI(command string, opts controlCLIOptions, stdin io.Reader, stdout, stderr io.Writer) (retErr error) {
 	dataDir, err := config.ResolveDataDir(opts.DataDir)
 	if err != nil {
 		return err
 	}
-	session, err := readControlSession(controlSessionPath(dataDir))
+	vault, err := secure.OpenVault(dataDir, nil)
 	if err != nil {
 		return err
 	}
+	session, err := readControlSession(controlSessionPath(dataDir), vault)
+	if err != nil {
+		return err
+	}
+	secrets := []string{session.Token}
 	defer func() {
 		if retErr != nil {
-			retErr = redactError(retErr, []string{session.Token})
+			retErr = redactError(retErr, secrets)
 		}
 	}()
-	return executeControlRequest(command, session, stdout)
+	adminToken := ""
+	if command == "logout" {
+		password, err := readAdminPassword(stdin, stderr)
+		if err != nil {
+			return err
+		}
+		adminToken, err = unlockAdminCLI(session, password)
+		if err != nil {
+			return err
+		}
+		secrets = append(secrets, adminToken)
+	}
+	return executeControlRequest(command, session, adminToken, stdout)
 }
 
-func executeControlRequest(command string, session controlSession, stdout io.Writer) error {
+func readAdminPassword(stdin io.Reader, stderr io.Writer) (string, error) {
+	if stdin == nil {
+		return "", errors.New("administrator password is required on stdin")
+	}
+	if file, ok := stdin.(*os.File); ok && term.IsTerminal(int(file.Fd())) {
+		_, _ = io.WriteString(stderr, "Administrator password: ")
+		raw, err := term.ReadPassword(int(file.Fd()))
+		_, _ = io.WriteString(stderr, "\n")
+		if err != nil {
+			return "", fmt.Errorf("read administrator password: %w", err)
+		}
+		password := strings.TrimRight(string(raw), "\r\n")
+		if password == "" {
+			return "", errors.New("administrator password is required on stdin")
+		}
+		return password, nil
+	}
+	reader := bufio.NewReader(io.LimitReader(stdin, 1024))
+	line, err := reader.ReadString('\n')
+	if err != nil && !errors.Is(err, io.EOF) {
+		return "", fmt.Errorf("read administrator password: %w", err)
+	}
+	password := strings.TrimRight(line, "\r\n")
+	if password == "" {
+		return "", errors.New("administrator password is required on stdin")
+	}
+	return password, nil
+}
+
+func unlockAdminCLI(session controlSession, password string) (string, error) {
+	baseURL, err := controlSessionURL(session.Control)
+	if err != nil {
+		return "", err
+	}
+	payload, err := json.Marshal(struct {
+		Password string `json:"password"`
+	}{Password: password})
+	if err != nil {
+		return "", fmt.Errorf("encode administrator unlock request: %w", err)
+	}
+	request, err := http.NewRequest(http.MethodPost, baseURL+"/api/admin/unlock", bytes.NewReader(payload))
+	if err != nil {
+		return "", fmt.Errorf("build administrator unlock request: %w", err)
+	}
+	request.Header.Set("Authorization", "Bearer "+session.Token)
+	request.Header.Set("Content-Type", "application/json")
+	request.Header.Set("Accept", "application/json")
+
+	client := newControlCLIClient()
+	defer client.CloseIdleConnections()
+	response, err := client.Do(request)
+	if err != nil {
+		return "", fmt.Errorf("control session is stale or unreachable: %w", err)
+	}
+	defer response.Body.Close()
+	body, err := io.ReadAll(io.LimitReader(response.Body, maxControlResponseBytes+1))
+	if err != nil {
+		return "", fmt.Errorf("read administrator unlock response: %w", err)
+	}
+	if len(body) > maxControlResponseBytes {
+		return "", errors.New("administrator unlock response is too large")
+	}
+	if response.StatusCode < http.StatusOK || response.StatusCode >= http.StatusMultipleChoices {
+		return "", fmt.Errorf("administrator unlock failed: %s", controlAPIErrorMessage(response.StatusCode, body))
+	}
+	var decoded struct {
+		Token string `json:"token"`
+	}
+	if err := json.Unmarshal(body, &decoded); err != nil || strings.TrimSpace(decoded.Token) == "" {
+		return "", errors.New("administrator unlock response is invalid")
+	}
+	return decoded.Token, nil
+}
+
+func executeControlRequest(command string, session controlSession, adminToken string, stdout io.Writer) error {
 	baseURL, err := controlSessionURL(session.Control)
 	if err != nil {
 		return err
@@ -93,6 +190,9 @@ func executeControlRequest(command string, session controlSession, stdout io.Wri
 	}
 	request.Header.Set("Authorization", "Bearer "+session.Token)
 	request.Header.Set("Accept", "application/json")
+	if adminToken != "" {
+		request.Header.Set(control.AdminTokenHeader, adminToken)
+	}
 
 	client := newControlCLIClient()
 	defer client.CloseIdleConnections()
@@ -112,6 +212,9 @@ func executeControlRequest(command string, session controlSession, stdout io.Wri
 		message := controlAPIErrorMessage(response.StatusCode, body)
 		if response.StatusCode == http.StatusUnauthorized {
 			return fmt.Errorf("control session is expired or unauthorized: %s", message)
+		}
+		if response.StatusCode == http.StatusForbidden {
+			return fmt.Errorf("administrator authorization failed: %s", message)
 		}
 		return fmt.Errorf("control API returned HTTP %d: %s", response.StatusCode, message)
 	}

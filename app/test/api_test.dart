@@ -10,7 +10,15 @@ void main() {
   const token = 'test-control-token';
 
   late HttpServer server;
-  late List<({String method, String path, String? authorization, String body})>
+  late List<
+    ({
+      String method,
+      String path,
+      String? authorization,
+      String? adminToken,
+      String body,
+    })
+  >
   requests;
   late Future<Object?> Function(HttpRequest request, Map<String, Object?>? body)
   handler;
@@ -29,6 +37,7 @@ void main() {
           method: request.method,
           path: request.uri.path,
           authorization: request.headers.value(HttpHeaders.authorizationHeader),
+          adminToken: request.headers.value('X-Tailnet-Admin-Token'),
           body: body,
         ));
         final result = await handler(request, decoded);
@@ -457,6 +466,113 @@ void main() {
         () => HttpTailnetApi(controlAddress: '', token: token),
         throwsA(isA<ArgumentError>()),
       );
+    });
+
+    test('admin unlock issues a token used by sensitive requests', () async {
+      final now = DateTime.utc(2026, 12, 30, 6, 55);
+      handler = (request, body) async {
+        if (request.uri.path == '/api/admin/unlock') {
+          return {
+            'token': 'admin-session-token',
+            'expiresAt': '2026-12-30T07:00:00Z',
+          };
+        }
+        return {'status': statusJson()};
+      };
+      final api = HttpTailnetApi(
+        controlAddress: controlAddress(),
+        token: token,
+        now: () => now,
+      );
+
+      await api.unlockAdmin('correct-password');
+      expect(api.hasAdminSession, isTrue);
+      await api.updateSettings({'interfaceName': 'WLAN'});
+
+      expect(requests.first.path, '/api/admin/unlock');
+      expect(jsonDecode(requests.first.body), {'password': 'correct-password'});
+      expect(requests.last.path, '/api/settings');
+      expect(requests.last.adminToken, 'admin-session-token');
+      api.close();
+    });
+
+    test('security endpoints setup, read and reset admin session', () async {
+      final now = DateTime.utc(2026, 12, 30, 6, 55);
+      handler = (request, body) async {
+        if (request.uri.path == '/api/security') {
+          return {'passwordConfigured': false};
+        }
+        if (request.uri.path == '/api/admin/setup') {
+          return {'token': 'setup-token', 'expiresAt': '2026-12-30T07:00:00Z'};
+        }
+        if (request.uri.path == '/api/admin/reset') {
+          return {'ok': true};
+        }
+        return const _Response(404, {'error': 'not found'});
+      };
+      final api = HttpTailnetApi(
+        controlAddress: controlAddress(),
+        token: token,
+        now: () => now,
+      );
+
+      final status = await api.fetchSecurity();
+      expect(status.passwordConfigured, isFalse);
+      await api.setupAdminPassword('new-password-123');
+      expect(api.hasAdminSession, isTrue);
+      await api.resetSecurity();
+      expect(api.hasAdminSession, isFalse);
+
+      expect(requests.map((request) => request.path), [
+        '/api/security',
+        '/api/admin/setup',
+        '/api/admin/reset',
+      ]);
+      expect(jsonDecode(requests[1].body), {'password': 'new-password-123'});
+      expect(jsonDecode(requests[2].body), {'confirm': 'RESET'});
+      api.close();
+    });
+
+    test('admin session expires locally and clears on forbidden', () async {
+      var now = DateTime.utc(2026, 12, 30, 6, 0, 0);
+      handler = (request, body) async {
+        if (request.uri.path == '/api/admin/unlock') {
+          return {
+            'token': 'expiring-admin-token',
+            'expiresAt': '2026-12-30T06:05:00Z',
+          };
+        }
+        if (request.uri.path == '/api/settings') {
+          return const _Response(403, {
+            'error': 'administrator password required',
+          });
+        }
+        return {'status': statusJson()};
+      };
+      final api = HttpTailnetApi(
+        controlAddress: controlAddress(),
+        token: token,
+        now: () => now,
+      );
+
+      await api.unlockAdmin('correct-password');
+      expect(api.hasAdminSession, isTrue);
+      await expectLater(
+        api.updateSettings({'allowPublic': true}),
+        throwsA(
+          isA<ApiException>().having(
+            (error) => error.statusCode,
+            'statusCode',
+            403,
+          ),
+        ),
+      );
+      expect(api.hasAdminSession, isFalse);
+
+      await api.unlockAdmin('correct-password');
+      now = DateTime.utc(2026, 12, 30, 6, 5, 1);
+      expect(api.hasAdminSession, isFalse);
+      api.close();
     });
   });
 }

@@ -33,9 +33,6 @@ func NewManager(opts Options) *Manager {
 	if opts.ValidateInterface == nil {
 		opts.ValidateInterface = bind.Validate
 	}
-	if opts.NewBackend == nil {
-		opts.NewBackend = newTSNetBackend
-	}
 	if opts.PollInterval <= 0 {
 		opts.PollInterval = defaultPollInterval
 	}
@@ -163,7 +160,32 @@ func (m *Manager) startConfiguredLocked(ctx context.Context) error {
 
 func (m *Manager) startActiveLocked(ctx context.Context, cfg config.Config, info bind.InterfaceInfo) error {
 	stateDir := config.StateDir(cfg, m.opts.DataDir)
-	backend := m.opts.NewBackend(info, cfg, stateDir, m.opts.Logger)
+	var backend Backend
+	if m.opts.NewBackend != nil {
+		backend = m.opts.NewBackend(info, cfg, stateDir, m.opts.Logger)
+	} else {
+		if m.opts.NewStateStore == nil {
+			err := errors.New("encrypted state store factory is not configured")
+			m.mu.Lock()
+			m.runtimeErr = err.Error()
+			m.state = StateFailed
+			m.mu.Unlock()
+			m.logf("runtime: %v", err)
+			return err
+		}
+		store, err := m.opts.NewStateStore(stateDir)
+		if err != nil {
+			wrapped := fmt.Errorf("open encrypted state in %s: %w", stateDir, err)
+			m.mu.Lock()
+			m.runtimeErr = wrapped.Error()
+			m.backendState = ""
+			m.state = StateFailed
+			m.mu.Unlock()
+			m.logf("runtime: %v", wrapped)
+			return wrapped
+		}
+		backend = newTSNetBackend(info, cfg, stateDir, store, m.opts.Logger)
+	}
 	if backend == nil {
 		err := errors.New("backend factory returned nil")
 		m.mu.Lock()

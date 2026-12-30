@@ -16,6 +16,7 @@ CoreStatus testStatus({
   List<String> routes = const [],
   List<Peer> peers = const [],
   String interfaceName = 'WLAN',
+  String authKey = '',
   bool interfaceAvailable = true,
   String interfaceError = '',
   String listenAddr = '127.0.0.1:7891',
@@ -33,11 +34,18 @@ CoreStatus testStatus({
   bool exitNodeAllowLanAccess = true,
   List<ForwardRule> forwards = const [],
   ProxyAuthConfig proxyAuth = const ProxyAuthConfig(),
+  SecretPresence? secrets,
   List<ForwardStatus> forwardStatuses = const [],
   String dataDir = 'C:/Users/test/AppData/Roaming/tailnet',
   String configPath = 'C:/Users/test/AppData/Roaming/tailnet/config.json',
   String version = '0.1.0',
 }) {
+  final presence =
+      secrets ??
+      SecretPresence(
+        authKeySet: authKey.isNotEmpty,
+        proxyPasswordSet: proxyAuth.password.isNotEmpty,
+      );
   final resolvedForwardStatuses = forwardStatuses.isNotEmpty
       ? forwardStatuses
       : [
@@ -66,6 +74,7 @@ CoreStatus testStatus({
       interfaceName: interfaceName,
       listenAddr: listenAddr,
       hostname: hostnameConfig,
+      authKey: authKey,
       controlUrl: controlUrl,
       stateDir: stateDir,
       acceptRoutes: acceptRoutes,
@@ -76,6 +85,7 @@ CoreStatus testStatus({
       forwards: forwards,
       proxyAuth: proxyAuth,
     ),
+    secrets: presence,
     proxy: ProxyStatus(
       listening: proxyListening,
       address: proxyAddress,
@@ -142,9 +152,16 @@ SettingsResponse testSettings({
   bool exitNodeAllowLanAccess = true,
   List<ForwardRule> forwards = const [],
   ProxyAuthConfig proxyAuth = const ProxyAuthConfig(),
+  SecretPresence? secrets,
   String dataDir = 'C:/Users/test/AppData/Roaming/tailnet',
   String configPath = 'C:/Users/test/AppData/Roaming/tailnet/config.json',
 }) {
+  final presence =
+      secrets ??
+      SecretPresence(
+        authKeySet: authKey.isNotEmpty,
+        proxyPasswordSet: proxyAuth.password.isNotEmpty,
+      );
   return SettingsResponse(
     config: Config(
       interfaceName: interfaceName,
@@ -161,6 +178,7 @@ SettingsResponse testSettings({
       forwards: forwards,
       proxyAuth: proxyAuth,
     ),
+    secrets: presence,
     dataDir: dataDir,
     configPath: configPath,
   );
@@ -251,6 +269,10 @@ class FakeTailnetApi implements TailnetApi {
   Object? updateSettingsError;
   Object? exitNodeError;
   Object? pingError;
+  Object? fetchSecurityError;
+  Object? setupAdminError;
+  Object? unlockAdminError;
+  Object? resetSecurityError;
   final Map<String, Object?> pingErrors = {};
   final Map<String, PingResult> pingResults = {};
   final Map<String, Completer<void>> pingGates = {};
@@ -274,12 +296,37 @@ class FakeTailnetApi implements TailnetApi {
   int fetchHealthCalls = 0;
   int fetchSettingsCalls = 0;
   int fetchInterfacesCalls = 0;
+  int setupCalls = 0;
+  int unlockCalls = 0;
+  int resetCalls = 0;
   int activeStatusCalls = 0;
   int maxConcurrentStatusCalls = 0;
   int activePingCalls = 0;
   int maxConcurrentPingCalls = 0;
 
   PingResult pingResult = const PingResult(latencyMs: 12, direct: true);
+  bool adminSession = true;
+  bool passwordConfigured = true;
+  String adminPassword = '';
+
+  @override
+  bool get hasAdminSession => adminSession;
+
+  void _requireAdmin() {
+    if (!adminSession) {
+      throw const ApiException(
+        'administrator password required',
+        statusCode: 403,
+      );
+    }
+  }
+
+  SecretPresence _secretsFor(Config config) {
+    return SecretPresence(
+      authKeySet: config.authKey.isNotEmpty,
+      proxyPasswordSet: config.proxyAuth.password.isNotEmpty,
+    );
+  }
 
   @override
   Future<CoreStatus> fetchStatus() async {
@@ -337,7 +384,84 @@ class FakeTailnetApi implements TailnetApi {
   }
 
   @override
+  Future<SecurityStatus> fetchSecurity() async {
+    final error = fetchSecurityError;
+    if (error != null) {
+      throw error;
+    }
+    return SecurityStatus(passwordConfigured: passwordConfigured);
+  }
+
+  @override
+  Future<void> setupAdminPassword(String password) async {
+    setupCalls++;
+    final error = setupAdminError;
+    if (error != null) {
+      throw error;
+    }
+    if (passwordConfigured) {
+      throw const ApiException(
+        'administrator password is already configured',
+        statusCode: 409,
+      );
+    }
+    if (password.length < 8) {
+      throw const ApiException(
+        'administrator password must be 8 to 256 bytes and not blank',
+        statusCode: 400,
+      );
+    }
+    adminPassword = password;
+    passwordConfigured = true;
+    adminSession = true;
+  }
+
+  @override
+  Future<void> unlockAdmin(String password) async {
+    unlockCalls++;
+    final error = unlockAdminError;
+    if (error != null) {
+      throw error;
+    }
+    if (!passwordConfigured) {
+      throw const ApiException(
+        'administrator password is not configured',
+        statusCode: 409,
+      );
+    }
+    if (password != adminPassword) {
+      throw const ApiException(
+        'invalid administrator password',
+        statusCode: 403,
+      );
+    }
+    adminSession = true;
+  }
+
+  @override
+  Future<void> resetSecurity() async {
+    resetCalls++;
+    final error = resetSecurityError;
+    if (error != null) {
+      throw error;
+    }
+    passwordConfigured = false;
+    adminPassword = '';
+    adminSession = false;
+    status = testStatus(
+      state: CoreState.unconfigured,
+      backendState: '',
+      online: false,
+      interfaceName: '',
+      interfaceAvailable: false,
+      proxyListening: false,
+    );
+    settings = testSettings(interfaceName: '');
+  }
+
+  @override
   Future<CoreStatus> updateSettings(Map<String, Object?> patch) async {
+    _requireAdmin();
     settingsPatches.add(patch);
     updateSettingsPatches.add(patch);
     final gate = updateSettingsGate;
@@ -352,8 +476,10 @@ class FakeTailnetApi implements TailnetApi {
       throw error;
     }
     final config = applyConfigPatch(status.config, patch);
+    final secrets = _secretsFor(config);
     status = status.copyWith(
       config: config,
+      secrets: secrets,
       exitNode: config.exitNode,
       forwards: [
         for (final rule in config.forwards)
@@ -364,7 +490,7 @@ class FakeTailnetApi implements TailnetApi {
           ),
       ],
     );
-    settings = settings.copyWith(config: config);
+    settings = settings.copyWith(config: config, secrets: secrets);
     return status;
   }
 
@@ -379,18 +505,24 @@ class FakeTailnetApi implements TailnetApi {
 
   @override
   Future<void> logout() async {
+    _requireAdmin();
     logoutCalls++;
     final error = logoutError;
     if (error != null) {
       throw error;
     }
     final config = status.config.copyWith(authKey: '');
-    status = status.copyWith(config: config);
-    settings = settings.copyWith(config: config);
+    final secrets = SecretPresence(
+      authKeySet: false,
+      proxyPasswordSet: status.secrets.proxyPasswordSet,
+    );
+    status = status.copyWith(config: config, secrets: secrets);
+    settings = settings.copyWith(config: config, secrets: secrets);
   }
 
   @override
   Future<CoreStatus> setExitNode(String exitNode) async {
+    _requireAdmin();
     exitNodeCalls.add(exitNode);
     final error = exitNodeError;
     if (error != null) {
@@ -398,7 +530,7 @@ class FakeTailnetApi implements TailnetApi {
     }
     final config = status.config.copyWith(exitNode: exitNode);
     status = status.copyWith(config: config, exitNode: exitNode);
-    settings = settings.copyWith(config: config);
+    settings = settings.copyWith(config: config, secrets: status.secrets);
     return status;
   }
 

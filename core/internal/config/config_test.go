@@ -238,12 +238,12 @@ func TestSaveAtomicOverwrite(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(entries) != 1 || entries[0].Name() != "config.json" {
-		var names []string
-		for _, entry := range entries {
-			names = append(names, entry.Name())
-		}
-		t.Fatalf("directory entries = %v, want only config.json", names)
+	names := make([]string, 0, len(entries))
+	for _, entry := range entries {
+		names = append(names, entry.Name())
+	}
+	if !reflect.DeepEqual(names, []string{"config.json", "vault.key"}) {
+		t.Fatalf("directory entries = %v, want config.json and vault.key", names)
 	}
 	raw, err := os.ReadFile(path)
 	if err != nil {
@@ -252,6 +252,9 @@ func TestSaveAtomicOverwrite(t *testing.T) {
 	var decoded map[string]any
 	if err := json.Unmarshal(raw, &decoded); err != nil {
 		t.Fatalf("saved file is not JSON: %v", err)
+	}
+	if decoded["format"] != "tailnet-sealed-v1" {
+		t.Fatalf("saved file format = %v, want encrypted envelope", decoded["format"])
 	}
 	if !strings.HasSuffix(string(raw), "\n") {
 		t.Fatal("saved config does not end with newline")

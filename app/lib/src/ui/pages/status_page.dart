@@ -7,6 +7,7 @@ import 'package:tailnet/src/state/app_state.dart';
 import 'package:tailnet/src/state/providers.dart';
 import 'package:tailnet/src/state/tailnet_controller.dart';
 import 'package:tailnet/src/ui/glyphs.dart';
+import 'package:tailnet/src/ui/widgets/admin_password_dialog.dart';
 import 'package:tailnet/src/ui/widgets/common.dart';
 
 class StatusPage extends ConsumerStatefulWidget {
@@ -70,7 +71,17 @@ class _StatusPageState extends ConsumerState<StatusPage> {
     if (confirmed != true || !mounted) {
       return;
     }
-    await _run(() => ref.read(tailnetControllerProvider.notifier).logout());
+    try {
+      final unlocked = await ensureAdminUnlocked(context, ref);
+      if (!unlocked || !mounted) {
+        return;
+      }
+      await _run(() => ref.read(tailnetControllerProvider.notifier).logout());
+    } catch (error) {
+      if (mounted) {
+        setState(() => _actionError = errorTextOf(error));
+      }
+    }
   }
 
   Future<void> _openUrl(String url) async {

@@ -1,6 +1,7 @@
 import 'package:flutter/foundation.dart';
 import 'package:tailnet/src/models/config.dart';
 import 'package:tailnet/src/models/json_utils.dart';
+import 'package:tailnet/src/models/security.dart';
 
 enum CoreState {
   unconfigured('unconfigured', '未配置'),
@@ -191,6 +192,7 @@ class CoreStatus {
     this.exitNode = '',
     this.forwards = const [],
     this.config = const Config(),
+    this.secrets = const SecretPresence(),
     this.proxy = const ProxyStatus(),
     this.interface = const InterfaceStatus(),
     this.dataDir = '',
@@ -227,6 +229,7 @@ class CoreStatus {
                 ForwardStatus(listen: rule.listen, target: rule.target),
             ],
       config: config,
+      secrets: SecretPresence.fromJson(mapValue(json['secrets'])),
       proxy: ProxyStatus.fromJson(mapValue(json['proxy'])),
       interface: InterfaceStatus.fromJson(mapValue(json['interface'])),
       dataDir: stringValue(json['dataDir']),
@@ -249,6 +252,7 @@ class CoreStatus {
   final String exitNode;
   final List<ForwardStatus> forwards;
   final Config config;
+  final SecretPresence secrets;
   final ProxyStatus proxy;
   final InterfaceStatus interface;
   final String dataDir;
@@ -290,6 +294,7 @@ class CoreStatus {
     String? exitNode,
     List<ForwardStatus>? forwards,
     Config? config,
+    SecretPresence? secrets,
     ProxyStatus? proxy,
     InterfaceStatus? interface,
     String? dataDir,
@@ -311,6 +316,7 @@ class CoreStatus {
       exitNode: exitNode ?? this.exitNode,
       forwards: forwards ?? this.forwards,
       config: config ?? this.config,
+      secrets: secrets ?? this.secrets,
       proxy: proxy ?? this.proxy,
       interface: interface ?? this.interface,
       dataDir: dataDir ?? this.dataDir,

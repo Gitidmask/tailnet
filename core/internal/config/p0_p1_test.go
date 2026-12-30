@@ -246,11 +246,11 @@ func TestP1SaveWritesDefaultNewFields(t *testing.T) {
 	if err := config.Save(path, config.Default()); err != nil {
 		t.Fatalf("Save() = %v", err)
 	}
-	raw, err := os.ReadFile(path)
+	loaded, err := config.Load(path)
 	if err != nil {
 		t.Fatal(err)
 	}
-	obj := marshalJSONMap(t, json.RawMessage(raw))
+	obj := marshalJSONMap(t, loaded)
 	if array, ok := obj["forwards"].([]any); !ok || len(array) != 0 {
 		t.Fatalf("saved forwards = %#v, want []", obj["forwards"])
 	}

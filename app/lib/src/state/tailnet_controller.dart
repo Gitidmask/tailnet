@@ -37,6 +37,8 @@ class TailnetController extends Notifier<AppState> {
 
   TailnetApi? get _api => _session?.api;
 
+  bool get hasAdminSession => _api?.hasAdminSession ?? false;
+
   String _messageOf(Object error) {
     if (error is ApiException) {
       return error.message;
@@ -218,7 +220,10 @@ class TailnetController extends Notifier<AppState> {
       if (status != null) {
         state = state.copyWith(
           status: status,
-          settings: state.settings?.copyWith(config: status!.config),
+          settings: state.settings?.copyWith(
+            config: status!.config,
+            secrets: status!.secrets,
+          ),
           health: health ?? state.health,
           statusError: null,
           healthError: healthError,
@@ -263,7 +268,10 @@ class TailnetController extends Notifier<AppState> {
       state = state.copyWith(
         status: fetched,
         health: health ?? state.health,
-        settings: state.settings?.copyWith(config: fetched.config),
+        settings: state.settings?.copyWith(
+          config: fetched.config,
+          secrets: fetched.secrets,
+        ),
         statusError: null,
         healthError: healthError,
       );
@@ -287,6 +295,32 @@ class TailnetController extends Notifier<AppState> {
       return;
     }
     state = state.copyWith(settings: settings);
+  }
+
+  Future<SecurityStatus> fetchSecurity() async {
+    final api = _api ?? (throw const ApiException('后台服务尚未就绪'));
+    return api.fetchSecurity();
+  }
+
+  Future<void> setupAdminPassword(String password) async {
+    final api = _api ?? (throw const ApiException('后台服务尚未就绪'));
+    await api.setupAdminPassword(password);
+  }
+
+  Future<void> unlockAdmin(String password) async {
+    final api = _api ?? (throw const ApiException('后台服务尚未就绪'));
+    await api.unlockAdmin(password);
+  }
+
+  Future<void> resetSecurity() async {
+    final api = _api ?? (throw const ApiException('后台服务尚未就绪'));
+    final generation = _generation;
+    await api.resetSecurity();
+    if (_disposed || generation != _generation) {
+      return;
+    }
+    await refreshSettings();
+    await refreshStatus();
   }
 
   Future<void> refreshInterfaces() async {
@@ -326,7 +360,10 @@ class TailnetController extends Notifier<AppState> {
     }
     state = state.copyWith(
       status: status,
-      settings: state.settings?.copyWith(config: status.config),
+      settings: state.settings?.copyWith(
+        config: status.config,
+        secrets: status.secrets,
+      ),
       statusError: null,
     );
     try {
@@ -346,7 +383,10 @@ class TailnetController extends Notifier<AppState> {
     }
     state = state.copyWith(
       status: status,
-      settings: state.settings?.copyWith(config: status.config),
+      settings: state.settings?.copyWith(
+        config: status.config,
+        secrets: status.secrets,
+      ),
       statusError: null,
     );
     try {

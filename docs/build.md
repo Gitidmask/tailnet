@@ -1,6 +1,6 @@
 # 构建、打包与 CI
 
-本文说明 `tailnet` v0.1 的 Windows 本地构建、免安装 ZIP、Inno Setup 打包和 GitHub Actions 工作流。项目当前版本为 `0.1.1`。
+本文说明 `tailnet` v0.1 的 Windows 本地构建、免安装 ZIP、Inno Setup 打包和 GitHub Actions 工作流。项目当前版本为 `0.1.2`。
 
 ## 前置环境
 
@@ -172,7 +172,7 @@ iscc packaging/windows/tailnet.iss
 
 `packaging/windows/tailnet.iss` 负责打包 `app/build/windows/x64/runner/Release/` 整个目录：
 
-- `AppName=tailnet`、`AppVersion=0.1.1`、`AppPublisher=tailnet`；
+- `AppName=tailnet`、`AppVersion=0.1.2`、`AppPublisher=tailnet`；
 - `PrivilegesRequired=lowest`，`DefaultDirName={localappdata}\Programs\tailnet`，按当前用户安装，无需管理员权限；
 - `ArchitecturesAllowed=x64compatible` 与 `ArchitecturesInstallIn64BitMode=x64compatible`；
 - `CloseApplications=yes`：升级或覆盖安装时由 Restart Manager 尝试关闭占用文件的运行中程序；
@@ -186,8 +186,8 @@ iscc packaging/windows/tailnet.iss
 
 版本升级时，请同步检查以下位置，避免安装包、文件属性与 API 版本不一致：
 
-- `app/windows/runner/Runner.rc`（Windows 文件版本资源，当前为 `0.1.1`）；
-- `packaging/windows/tailnet.iss`（`AppVersion`，当前为 `0.1.1`）；
+- `app/windows/runner/Runner.rc`（Windows 文件版本资源，当前为 `0.1.2`）；
+- `packaging/windows/tailnet.iss`（`AppVersion`，当前为 `0.1.2`）；
 - `docs/api-contract.md` 中的版本字段；
 - `app/pubspec.yaml`（Flutter 构建版本，需与发布元数据保持一致；该文件由 UI 侧维护）。
 - `tool/package_portable.ps1` 中的 Release 必需条目列表（若 Flutter 输出运行库或资源路径变化）。
@@ -230,8 +230,8 @@ iscc packaging/windows/tailnet.iss
 发布 tag 示例：
 
 ```powershell
-git tag v0.1.1
-git push origin v0.1.1
+git tag v0.1.2
+git push origin v0.1.2
 ```
 
 ## 常见错误与排查

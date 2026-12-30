@@ -20,7 +20,7 @@ import (
 )
 
 const (
-	Version              = "0.1.1"
+	Version              = "0.1.2"
 	DefaultListenAddr    = "127.0.0.1:7891"
 	MaxForwards          = 64
 	MaxProxyAuthBytes    = 255
